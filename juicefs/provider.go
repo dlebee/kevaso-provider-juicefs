@@ -507,6 +507,34 @@ func (p *Provider) GetVolume(ctx context.Context, ref ksi.VolumeRef) (ksi.Volume
 	return ksi.VolumeStatus{Handle: ref.Handle}, nil
 }
 
+// ExpandVolume implements ksi.Controller: the volume's quota raised to at least sizeBytes (whole
+// GiB), at once, on every client; never lowered, and nothing made (a file system that was never
+// formatted, or a folder that isn't there: NotFound). NodeExpansion is false: the file system is
+// JuiceFS's, not one Kevaso formatted.
+func (p *Provider) ExpandVolume(ctx context.Context, ref ksi.VolumeRef, sizeBytes int64) (ksi.ExpandStatus, error) {
+	if _, err := p.GetVolume(ctx, ref); err != nil { // checks the handle, class, file system, folder
+		return ksi.ExpandStatus{}, err
+	}
+	fs, err := ParamsFrom(ref.Parameters, ref.Secrets)
+	if err != nil {
+		return ksi.ExpandStatus{}, err
+	}
+	qctx, cancel := bound(ctx, p.CallTimeout)
+	defer cancel()
+	have, err := p.Run.Quota(qctx, fs.FS, "/"+ref.Handle)
+	if err != nil {
+		return ksi.ExpandStatus{}, timedOut(qctx, "juicefs quota get", err)
+	}
+	if want := QuotaGiB(sizeBytes); want > have {
+		if err := p.Run.SetQuota(qctx, fs.FS, "/"+ref.Handle, want); err != nil {
+			return ksi.ExpandStatus{}, timedOut(qctx, "juicefs quota set", err)
+		}
+		p.logf("file system %s (%s): %s grown to %d GiB (was %d)", fs.Name, fs.Key(), ref.Handle, want, have)
+		have = want
+	}
+	return ksi.ExpandStatus{SizeBytes: have << 30}, nil
+}
+
 // DeleteVolume implements ksi.Controller: removes the volume's folder, in the background (a big
 // one takes a while), answering ErrInProgress until it's gone.
 func (p *Provider) DeleteVolume(ctx context.Context, ref ksi.VolumeRef) error {
