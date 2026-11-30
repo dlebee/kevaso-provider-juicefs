@@ -324,6 +324,7 @@ spec:
   driver: juicefs
   parameters: { metadataURL: %q, bucket: %q }
   secretRef: { name: juicefs }
+  reclaimPolicy: Delete   # a claim deleted deletes its volume's folder and objects
 `, meta, bucket), "apply", "-f", "-")
 	// The controller side runs on one worker: the active one.
 	activeController := func() linodetest.Machine {
@@ -399,12 +400,30 @@ spec:
 		}
 		return len(names)
 	}
+	// The silo's volume is its claim's (a provider's class takes no inline volume): the claim
+	// first, then the silo naming it.
+	claimUID := func(name string) string {
+		t.Helper()
+		var c struct {
+			Metadata struct {
+				UID string `json:"uid"`
+			} `json:"metadata"`
+		}
+		if !cl.get(&c, "volumeclaim", name, ns) || c.Metadata.UID == "" {
+			t.Fatalf("claim %s: no UID", name)
+		}
+		return c.Metadata.UID
+	}
+	claim := func(name, size string) string {
+		return "apiVersion: kevaso/v1\nkind: VolumeClaim\nmetadata: { name: " + name + ", namespace: e2e }\nspec: { class: juicefs, size: " + size + " }\n"
+	}
 	apply := func(size string) {
 		t.Helper()
 		cl.c.MustKvo(`apiVersion: kevaso/v1
 kind: Namespace
 metadata: { name: e2e }
 ---
+`+claim("data", size)+`---
 apiVersion: kevaso/v1
 kind: Silo
 metadata: { name: data, namespace: e2e }
@@ -417,7 +436,7 @@ spec:
   placement: { hostSelector: { jfs: apps } }
   availability: { onHostLoss: Recreate }
   volumes:
-    - { name: data, class: juicefs, size: `+size+`, mountPath: /data }
+    - { name: data, claim: data, mountPath: /data }
 `, "apply", "-f", "-")
 	}
 	apply("1Gi")
@@ -426,9 +445,11 @@ spec:
 		s = get("data")
 		return s.mounted(), fmt.Sprintf("%+v", s.Status)
 	})
-	uid := s.Metadata.UID
+	// The volume's folder in the file system is its claim's (the Volume's ID is CLAIMUID/data); the
+	// node side mounts it where kevasod asks, below the silo's own folder.
+	uid := claimUID("data")
 	host := workers[s.Status.Host]
-	vol := "/var/lib/kevaso/volumes/" + uid + "/data"
+	vol := "/var/lib/kevaso/volumes/" + s.Metadata.UID + "/data"
 	if s.Status.Volumes[0].Handle != "volumes/"+uid+"/data" || s.Status.Volumes[0].SizeNotEnforced {
 		t.Fatalf("volume status: %+v", s.Status.Volumes[0])
 	}
@@ -509,21 +530,17 @@ spec:
 		t.Errorf("writing 1300 MiB into a 1 GiB volume: %v %q (want it refused)", err, lastLines(fill, 3))
 	}
 	kvo("exec", "silo", "data", "-n", ns, "--", "rm", "-f", "/data/fill")
-	apply("2Gi")
-	linodetest.Eventually(t, "the quota grown to 2 GiB", 3*time.Minute, func() (bool, string) {
-		q := quota()
-		return regexp.MustCompile(`2(\.0)? ?GiB`).MatchString(q), q
-	})
-	time.Sleep(20 * time.Second) // the mounting client reloads quotas now and then
-	fill2, err := cl.c.Kvo("", "exec", "silo", "data", "-n", ns, "--", "sh", "-c", "dd if=/dev/zero of=/data/fill bs=1M count=1300 conv=fsync 2>&1 && rm /data/fill && echo ok")
-	if err != nil || !strings.Contains(fill2, "ok") {
-		t.Errorf("1300 MiB into the grown 2 GiB volume: %v %q", err, lastLines(fill2, 3))
+	// A claim's spec (its size) can't change (core b1425e6e): nothing grows a claimed volume yet.
+	if out, err := cl.c.Kvo(claim("data", "2Gi"), "apply", "-f", "-"); err == nil {
+		t.Errorf("claim data grown to 2Gi: accepted (%s), but nothing grows a claimed volume", firstLine(out))
+	} else {
+		t.Logf("STEP 4 SKIP (grow): a claim's size can't change: %s", firstLine(out))
 	}
 	if now := strings.TrimSpace(cl.mustSSH(ctx, host, "docker inspect -f '{{.Id}} {{.State.StartedAt}}' "+cid)); now != ctr {
-		t.Errorf("growing the size restarted the silo: %q → %q", ctr, now)
+		t.Errorf("the refused resize restarted the silo: %q → %q", ctr, now)
 	}
 	s = get("data")
-	report("4", "1Gi: %s; dd of 1300 MiB refused (%s); size → 2Gi grew the quota with the same container running, and the same dd fit (status sizeBytes %d)",
+	report("4", "1Gi: %s; dd of 1300 MiB refused (%s) (status sizeBytes %d)",
 		firstLine(grepLine(q1, "GiB")), lastLines(fill, 1), s.Status.Volumes[0].SizeBytes)
 
 	// 5a. A container's own files are not kept, so a plain move is refused. --recreate (the silo
@@ -777,21 +794,36 @@ spec:
 	report("7", "Postgres down %ds: first failed write %s; phase %v; status went %s; juicefs status with the database down: %q; all: %s",
 		startAt-stopAt, ff, phases, strings.Join(reasons, " → "), lastLines(status, 2), conds(get("data")))
 
-	// 8. Deleting the silo deletes its folder and objects.
+	// 8. Deleting the silo keeps its claim's data; deleting the claim (reclaimPolicy Delete)
+	// deletes its folder and objects.
+	dataChunks := objects("kevaso/chunks/")
 	kvo("delete", "silo", "data", "-n", ns)
-	soft(t, "the volume's folder and objects gone", 8*time.Minute, func() (bool, string) {
+	linodetest.Eventually(t, "silo data gone", 5*time.Minute, func() (bool, string) {
 		_, err := cl.c.Kvo("", "get", "silo", "data", "-n", ns)
+		return err != nil, "still there"
+	})
+	time.Sleep(20 * time.Second)
+	if dir, _ := b.SSH(ctx, ctl, ctlNS+"ls -A "+root+"/volumes/"+uid+"/data 2>&1"); !strings.Contains(dir, "probe") {
+		t.Errorf("the silo deleted, its claim's folder: %q, want it kept (probe in it)", dir)
+	}
+	if n := objects("kevaso/chunks/"); n < dataChunks {
+		t.Errorf("the silo deleted, its claim's chunk objects: %d → %d, want them kept", dataChunks, n)
+	}
+	kvo("delete", "volumeclaim", "data", "-n", ns)
+	soft(t, "the claim's folder and objects gone", 8*time.Minute, func() (bool, string) {
+		_, err := cl.c.Kvo("", "get", "volumeclaim", "data", "-n", ns)
 		dir, _ := b.SSH(ctx, ctl, ctlNS+"ls -A "+root+"/volumes/ 2>&1")
 		n := objects("kevaso/chunks/")
-		return err != nil && strings.TrimSpace(dir) == "" && n == 0, fmt.Sprintf("silo gone=%v volumes/=%q chunk objects=%d", err != nil, dir, n)
+		return err != nil && strings.TrimSpace(dir) == "" && n == 0, fmt.Sprintf("claim gone=%v volumes/=%q chunk objects=%d", err != nil, dir, n)
 	})
 	if q := cl.mustSSH(ctx, cp, metaPW+"juicefs quota list "+meta+" 2>&1"); strings.Contains(q, uid) {
 		t.Errorf("a quota is left for the deleted volume: %s", q)
 	}
-	report("8", "deleting the silo removed volumes/%s (nothing left under volumes/), its quota, and every chunk object in the bucket", uid)
+	report("8", "deleting the silo kept its claim's folder and %d chunk objects; deleting the claim (reclaimPolicy Delete) removed volumes/%s (nothing left under volumes/), its quota, and every chunk object in the bucket", dataChunks, uid)
 
 	// 8b. Removing the provider, or its class, while a volume is still in use.
-	cl.c.MustKvo(`apiVersion: kevaso/v1
+	cl.c.MustKvo(claim("keep", "1Gi")+`---
+apiVersion: kevaso/v1
 kind: Silo
 metadata: { name: keep, namespace: e2e }
 spec:
@@ -802,7 +834,7 @@ spec:
   resources: { cpu: 1, memory: 128Mi }
   placement: { hostSelector: { jfs: apps } }
   volumes:
-    - { name: keep, class: juicefs, size: 1Gi, mountPath: /keep }
+    - { name: keep, claim: keep, mountPath: /keep }
 `, "apply", "-f", "-")
 	var k silo
 	linodetest.Eventually(t, "silo keep running", 8*time.Minute, func() (bool, string) {
