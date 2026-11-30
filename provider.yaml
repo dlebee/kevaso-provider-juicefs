@@ -1,0 +1,50 @@
+# The JuiceFS Provider, and an example StorageClass (one JuiceFS file system).
+# `make provider.yaml BASE_URL=http://HOST:PORT` writes bin/provider.yaml with the sources' URLs
+# under that base and the sha256s of the binaries `make build` made.
+apiVersion: kevaso/v1
+kind: Provider
+metadata:
+  name: juicefs
+spec:
+  version: 0.2.0
+  drivers: [ksi]
+  # config (all optional): stateDir (the controller side's, default /var/lib/kevaso-provider-juicefs),
+  # volumesDir (the node side mounts only below it, default /var/lib/kevaso/volumes) and
+  # juicefsBinary (default juicefs, on PATH).
+  nodeSide:
+    # Its mounts must be the host's: kevasod, the container runtimes and virtiofsd use them.
+    needs:
+      root: true
+      capabilities: [CAP_SYS_ADMIN]
+      devices: [/dev/fuse]
+      hostMounts: true
+    sources:
+    - {os: linux, arch: amd64, url: "@BASE_URL@/kevaso-provider-juicefs-linux-amd64", sha256: "@SHA256_LINUX_AMD64@"}
+    - {os: linux, arch: arm64, url: "@BASE_URL@/kevaso-provider-juicefs-linux-arm64", sha256: "@SHA256_LINUX_ARM64@"}
+  controllerSide:
+    # It mounts each file system's root privately, in its state folder, to make and remove volumes' folders.
+    placement: {on: workers}
+    needs:
+      root: true
+      capabilities: [CAP_SYS_ADMIN]
+      devices: [/dev/fuse]
+      writePaths: [/var/lib/kevaso-provider-juicefs]
+    sources:
+    - {os: linux, arch: amd64, url: "@BASE_URL@/kevaso-provider-juicefs-linux-amd64", sha256: "@SHA256_LINUX_AMD64@"}
+    - {os: linux, arch: arm64, url: "@BASE_URL@/kevaso-provider-juicefs-linux-arm64", sha256: "@SHA256_LINUX_ARM64@"}
+---
+apiVersion: kevaso/v1
+kind: StorageClass
+metadata:
+  name: juicefs
+spec:
+  provider: juicefs
+  driver: juicefs
+  parameters:
+    metadataURL: postgres://juicefs@10.63.0.1:5432/juicefs   # no password here: the secret's meta-password
+    bucket: https://objects.example.com/kevaso-volumes
+    storage: s3          # the default
+    fileSystem: kevaso   # the default
+    cacheSizeMiB: "10240"
+  secretRef:
+    name: juicefs   # a Secret in kevaso-system with the keys access-key, secret-key and meta-password (each optional)

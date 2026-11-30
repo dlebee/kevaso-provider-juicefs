@@ -10,76 +10,113 @@ import (
 	"syscall"
 	"testing"
 
-	"kevaso.com/core/sdk/kplugin"
-	"kevaso.com/core/sdk/kplugin/kplugintest"
+	"kevaso.com/core/sdk/driver"
+	"kevaso.com/core/sdk/drivertest"
+	"kevaso.com/core/sdk/ksi"
+	"kevaso.com/core/sdk/provider"
 )
 
 const testMeta = "postgres://juicefs@10.63.0.1:5432/juicefs"
 
+// testParams and testSecrets are a StorageClass's: one file system, its secret's three keys.
+var (
+	testParams  = map[string]string{ParamMetadataURL: testMeta, ParamBucket: "https://s3.example.com/acme-volumes"}
+	testSecrets = map[string][]byte{"access-key": []byte("s3cr3t-access\n"), "secret-key": []byte("s3cr3t-secret"), "meta-password": []byte("s3cr3t-meta")}
+)
+
 func testConfig(t *testing.T) Config {
-	return Config{
-		Classes: []Class{{Name: "juicefs", Metadata: testMeta, Bucket: "https://s3.example.com/acme-volumes",
-			Credentials: Credentials{AccessKey: &SecretRef{Name: "bucket", Key: "access-key"}, SecretKey: &SecretRef{Name: "bucket", Key: "secret-key"},
-				MetaPassword: &SecretRef{Name: "meta-password", Key: "password"}}}},
-		StateDir:   t.TempDir(),
-		VolumesDir: t.TempDir(),
-	}
+	return Config{StateDir: t.TempDir(), VolumesDir: t.TempDir()}
 }
 
-func testSecrets(name string) (string, error) {
-	if name == "gone_password" {
-		return "", os.ErrNotExist
+// testKey is the test file system's key: its root is StateDir/mnt/KEY.
+func testKey(t *testing.T) string {
+	t.Helper()
+	p, err := ParamsFrom(testParams, testSecrets)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return "s3cr3t-" + name, nil
+	return p.Key()
 }
 
-// Both sides keep the plugin protocol's promises (the same suite the fake runs in core).
+func vol(id string, size int64) ksi.Volume {
+	return ksi.Volume{Class: Driver, ID: id, SizeBytes: size, Parameters: testParams, Secrets: testSecrets}
+}
+
+func ref(handle string) ksi.VolumeRef {
+	return ksi.VolumeRef{Class: Driver, Handle: handle, Parameters: testParams, Secrets: testSecrets}
+}
+
+// Both sides keep KSI's promises over the wire (the suite core's own drivers run).
 func TestConformance(t *testing.T) {
 	cfg := testConfig(t)
 	run := newFakeRunner()
-	kplugintest.Conformance(t, kplugintest.Suite{
-		Plugin:   New(cfg, run, testSecrets),
-		Node:     NewNode(cfg, run, testSecrets),
-		MountDir: cfg.VolumesDir,
+	drivertest.Conformance(t, drivertest.Suite{
+		Name:       Name,
+		Version:    Version,
+		Controller: New(cfg, run),
+		Node:       NewNode(cfg, run),
+		Parameters: testParams,
+		Secrets:    testSecrets,
+		MountDir:   cfg.VolumesDir,
+		Region:     "ca-central",
 	})
 }
 
-func TestInfo(t *testing.T) {
-	i, _ := New(testConfig(t), newFakeRunner(), testSecrets).Info(context.Background())
-	if len(i.Storage) != 1 || i.Storage[0].Topology != kplugin.TopologyGlobal || !i.Storage[0].Mounted() || i.Storage[0].OwnHostsOnly {
-		t.Fatalf("a juicefs class is global, mounted by the node side, on any host: %+v", i.Storage)
+func TestClasses(t *testing.T) {
+	cs, _ := New(testConfig(t), newFakeRunner()).StorageClasses(context.Background())
+	ns, _ := NewNode(testConfig(t), newFakeRunner()).MountClasses(context.Background())
+	if len(cs) != 1 || cs[0].Name != Driver || cs[0].Topology != ksi.TopologyGlobal || !cs[0].Mounted() || cs[0].OwnHostsOnly || !slices.Equal(cs, ns) {
+		t.Fatalf("one juicefs driver, global, mounted by the node side, on any host, on both sides: %+v %+v", cs, ns)
 	}
 }
 
-func TestConfigCheck(t *testing.T) {
-	ok := Class{Name: "juicefs", Metadata: testMeta, Bucket: "https://b"}
+func TestConfigFrom(t *testing.T) {
+	c, err := ConfigFrom(provider.Config{ConfigStateDir: "/srv/j", ConfigVolumesDir: "/v", ConfigJuiceFSBinary: "/opt/juicefs"})
+	if err != nil || c.StateDir != "/srv/j" || c.VolumesDir != "/v" || c.Runner().Binary != "/opt/juicefs" {
+		t.Fatalf("%+v %v", c, err)
+	}
+	if c, err := ConfigFrom(nil); err != nil || c != (Config{}) {
+		t.Fatalf("empty: %+v %v", c, err)
+	}
+	for _, bad := range []provider.Config{{"classes": "[]"}, {ConfigStateDir: "relative"}} {
+		if _, err := ConfigFrom(bad); err == nil {
+			t.Errorf("%v accepted", bad)
+		}
+	}
+}
+
+func TestParamsFrom(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		cfg  Config
-		want string
+		name   string
+		params map[string]string
+		want   string
 	}{
-		{"fine", Config{Classes: []Class{ok}}, ""},
-		{"no classes", Config{}, "no classes"},
-		{"bad name", Config{Classes: []Class{{Name: "Juice FS", Metadata: testMeta, Bucket: "b"}}}, "name"},
-		{"twice", Config{Classes: []Class{ok, ok}}, "twice"},
-		{"no metadata", Config{Classes: []Class{{Name: "j", Bucket: "b"}}}, "no metadata"},
-		{"a password in the metadata URL", Config{Classes: []Class{{Name: "j", Metadata: "postgres://juicefs:hunter2@db:5432/jfs", Bucket: "b"}}}, "holds a password"},
-		{"a redis password too", Config{Classes: []Class{{Name: "j", Metadata: "redis://:hunter2@db:6379/1", Bucket: "b"}}}, "holds a password"},
-		{"a port is no password", Config{Classes: []Class{{Name: "j", Metadata: "redis://db:6379/1", Bucket: "b"}}}, ""},
-		{"no bucket", Config{Classes: []Class{{Name: "j", Metadata: testMeta}}}, "no bucket"},
-		{"a credential without its key", Config{Classes: []Class{{Name: "j", Metadata: testMeta, Bucket: "b",
-			Credentials: Credentials{MetaPassword: &SecretRef{Name: "juicefs"}}}}}, `credentials.metaPassword names a cluster secret and its key`},
-		{"a credential without its secret", Config{Classes: []Class{{Name: "j", Metadata: testMeta, Bucket: "b",
-			Credentials: Credentials{AccessKey: &SecretRef{Key: "access-key"}}}}}, `credentials.accessKey names a cluster secret and its key`},
-		{"named keys", Config{Classes: []Class{{Name: "j", Metadata: testMeta, Bucket: "b",
-			Credentials: Credentials{AccessKey: &SecretRef{Name: "juicefs", Key: "access-key"}, MetaPassword: &SecretRef{Name: "juicefs", Key: "metadata-password"}}}}}, ""},
+		{"fine", testParams, ""},
+		{"no metadata", map[string]string{ParamBucket: "b"}, "no parameter metadataURL"},
+		{"a password in the metadata URL", map[string]string{ParamMetadataURL: "postgres://juicefs:hunter2@db:5432/jfs", ParamBucket: "b"}, "holds a password"},
+		{"a redis password too", map[string]string{ParamMetadataURL: "redis://:hunter2@db:6379/1", ParamBucket: "b"}, "holds a password"},
+		{"a port is no password", map[string]string{ParamMetadataURL: "redis://db:6379/1", ParamBucket: "b"}, ""},
+		{"no bucket", map[string]string{ParamMetadataURL: testMeta}, "no parameter bucket"},
+		{"a cache size", map[string]string{ParamMetadataURL: testMeta, ParamBucket: "b", ParamCacheSizeMiB: "1024"}, ""},
+		{"a bad cache size", map[string]string{ParamMetadataURL: testMeta, ParamBucket: "b", ParamCacheSizeMiB: "1G"}, "cacheSizeMiB"},
+		{"a typo", map[string]string{ParamMetadataURL: testMeta, ParamBucket: "b", "metadataUrl": "x"}, "unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := tc.cfg.Check()
+			_, err := ParamsFrom(tc.params, nil)
 			if (tc.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.want)) {
 				t.Fatalf("got %v, want %q", err, tc.want)
 			}
 		})
+	}
+	p, err := ParamsFrom(map[string]string{ParamMetadataURL: testMeta, ParamBucket: "b", ParamCacheSizeMiB: "512"}, map[string][]byte{"meta-password": []byte("pw\n"), "other": []byte("x")})
+	if err != nil || p.Name != "kevaso" || p.Storage != "s3" || p.CacheSizeMiB != 512 || !slices.Equal(p.Env, []string{"META_PASSWORD=pw"}) {
+		t.Fatalf("defaults and the secret: %+v %v", p, err)
+	}
+	// The key is the file system's identity: its metadata and its name, nothing else.
+	q, _ := ParamsFrom(map[string]string{ParamMetadataURL: testMeta, ParamBucket: "other"}, nil)
+	r, _ := ParamsFrom(map[string]string{ParamMetadataURL: testMeta, ParamBucket: "b", ParamFileSystem: "other"}, nil)
+	if p.Key() != q.Key() || p.Key() == r.Key() || len(p.Key()) != 12 {
+		t.Fatalf("keys %s %s %s", p.Key(), q.Key(), r.Key())
 	}
 }
 
@@ -101,7 +138,7 @@ func TestHandleFor(t *testing.T) {
 	}
 }
 
-// The plugin unit runs with UMask=0077. A volume's new folders still end at volumeDirMode,
+// The side's unit runs with UMask=0077. A volume's new folders still end at volumeDirMode,
 // which is what lets kevaso-vmm traverse in and open root.raw. A folder that was already
 // there keeps the mode it had.
 func TestVolumePathModeIgnoresUmask(t *testing.T) {
@@ -120,11 +157,11 @@ func TestVolumePathModeIgnoresUmask(t *testing.T) {
 
 	t.Run("every level it creates", func(t *testing.T) {
 		cfg := testConfig(t)
-		p := New(cfg, newFakeRunner(), testSecrets)
-		if _, err := p.EnsureVolume(ctx, kplugin.Volume{Class: "juicefs", ID: "u1/disk.root", SizeBytes: 1 << 30}); err != nil {
+		p := New(cfg, newFakeRunner())
+		if _, err := p.EnsureVolume(ctx, vol("u1/disk.root", 1<<30)); err != nil {
 			t.Fatal(err)
 		}
-		base := filepath.Join(cfg.StateDir, "mnt", "juicefs")
+		base := filepath.Join(cfg.StateDir, "mnt", testKey(t))
 		for _, dir := range []string{
 			filepath.Join(base, "volumes"),
 			filepath.Join(base, "volumes", "u1"),
@@ -138,15 +175,15 @@ func TestVolumePathModeIgnoresUmask(t *testing.T) {
 
 	t.Run("an existing folder is left alone", func(t *testing.T) {
 		cfg := testConfig(t)
-		p := New(cfg, newFakeRunner(), testSecrets)
-		pre := filepath.Join(cfg.StateDir, "mnt", "juicefs", "volumes")
+		p := New(cfg, newFakeRunner())
+		pre := filepath.Join(cfg.StateDir, "mnt", testKey(t), "volumes")
 		if err := os.MkdirAll(pre, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Chmod(pre, 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := p.EnsureVolume(ctx, kplugin.Volume{Class: "juicefs", ID: "u1/disk.root", SizeBytes: 1 << 30}); err != nil {
+		if _, err := p.EnsureVolume(ctx, vol("u1/disk.root", 1<<30)); err != nil {
 			t.Fatal(err)
 		}
 		if got := modeOf(t, pre); got != 0o750 {
@@ -163,20 +200,23 @@ func TestVolumePathModeIgnoresUmask(t *testing.T) {
 	})
 }
 
-// The file system is formatted once, only when it never was; credentials go in the environment.
+// The file system is formatted once, only when it never was; the StorageClass's secret goes in
+// the environment, never the arguments.
 func TestFormatsOnlyOnce(t *testing.T) {
 	ctx := context.Background()
 	for _, already := range []bool{false, true} {
 		run := newFakeRunner()
 		run.formatted[testMeta] = already
 		cfg := testConfig(t)
-		p := New(cfg, run, testSecrets)
+		p := New(cfg, run)
 		for _, id := range []string{"u1/home", "u1/home", "u2/data"} {
-			st, err := p.EnsureVolume(ctx, kplugin.Volume{Class: "juicefs", ID: id, Region: "ca-central", SizeBytes: 1 << 30})
+			v := vol(id, 1<<30)
+			v.Region = "ca-central"
+			st, err := p.EnsureVolume(ctx, v)
 			if err != nil || st.Handle != "volumes/"+id || st.Region != "" {
 				t.Fatalf("ensure %s: %+v %v", id, st, err)
 			}
-			if fi, err := os.Stat(filepath.Join(cfg.StateDir, "mnt", "juicefs", "volumes", id)); err != nil || !fi.IsDir() {
+			if fi, err := os.Stat(filepath.Join(cfg.StateDir, "mnt", testKey(t), "volumes", id)); err != nil || !fi.IsDir() {
 				t.Fatalf("the volume's folder: %v", err)
 			}
 		}
@@ -195,11 +235,39 @@ func TestFormatsOnlyOnce(t *testing.T) {
 				t.Fatalf("a credential in the arguments: %s", c)
 			}
 			if strings.HasPrefix(c, "status") || strings.HasPrefix(c, "format") || strings.HasPrefix(c, "mount") {
-				if !slices.Contains(run.envs[i], "META_PASSWORD=s3cr3t-meta-password_password") || !slices.Contains(run.envs[i], "ACCESS_KEY=s3cr3t-bucket_access-key") {
-					t.Fatalf("%s without its credentials: %v", c, len(run.envs[i]))
+				if !slices.Equal(run.envs[i], []string{"ACCESS_KEY=s3cr3t-access", "SECRET_KEY=s3cr3t-secret", "META_PASSWORD=s3cr3t-meta"}) {
+					t.Fatalf("%s without its credentials: %d", c, len(run.envs[i]))
 				}
 			}
 		}
+	}
+}
+
+// Two StorageClasses are two file systems: each formatted and its root mounted on its own, by its
+// key; the same handle in each is a different folder.
+func TestTwoFileSystems(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	run := newFakeRunner()
+	p := New(cfg, run)
+	other := map[string]string{ParamMetadataURL: "redis://10.63.0.2:6379/1", ParamBucket: "https://r2.example.com/b"}
+	if _, err := p.EnsureVolume(ctx, vol("u1/home", 1<<30)); err != nil {
+		t.Fatal(err)
+	}
+	v := vol("u1/home", 1<<30)
+	v.Parameters = other
+	if _, err := p.EnsureVolume(ctx, v); err != nil {
+		t.Fatal(err)
+	}
+	if run.count("format") != 2 || run.count("mount") != 2 {
+		t.Fatalf("each file system formatted and mounted: %v", run.calls)
+	}
+	if err := p.DeleteVolume(ctx, ref("volumes/u1/home")); err != nil {
+		t.Fatal(err)
+	}
+	o, _ := ParamsFrom(other, nil)
+	if _, err := os.Stat(filepath.Join(cfg.StateDir, "mnt", o.Key(), "volumes/u1/home")); err != nil {
+		t.Fatalf("deleting from one file system deleted from the other: %v", err)
 	}
 }
 
@@ -208,60 +276,71 @@ func TestFormatsOnlyOnce(t *testing.T) {
 func TestDeleteLeavesNothing(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)
-	p := New(cfg, newFakeRunner(), testSecrets)
+	p := New(cfg, newFakeRunner())
 	for _, id := range []string{"u1/home", "u1/data"} {
-		if _, err := p.EnsureVolume(ctx, kplugin.Volume{Class: "juicefs", ID: id, SizeBytes: 1 << 30}); err != nil {
+		if _, err := p.EnsureVolume(ctx, vol(id, 1<<30)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	silo := filepath.Join(cfg.StateDir, "mnt", "juicefs", "volumes", "u1")
-	if err := p.DeleteVolume(ctx, kplugin.VolumeRef{Class: "juicefs", Handle: "volumes/u1/home"}); err != nil {
+	silo := filepath.Join(cfg.StateDir, "mnt", testKey(t), "volumes", "u1")
+	if err := p.DeleteVolume(ctx, ref("volumes/u1/home")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(silo, "data")); err != nil {
 		t.Fatalf("the silo's other volume went too: %v", err)
 	}
-	if err := p.DeleteVolume(ctx, kplugin.VolumeRef{Class: "juicefs", Handle: "volumes/u1/data"}); err != nil {
+	if err := p.DeleteVolume(ctx, ref("volumes/u1/data")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(silo); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("volumes/u1 is left: %v", err)
+	}
+	if err := p.DeleteVolume(ctx, ref("volumes/u1/data")); !errors.Is(err, driver.ErrNotFound) {
+		t.Fatalf("deleted twice: %v", err)
 	}
 }
 
 func TestControllerErrors(t *testing.T) {
 	ctx := context.Background()
 	run := newFakeRunner()
-	p := New(testConfig(t), run, testSecrets)
-	if _, err := p.EnsureVolume(ctx, kplugin.Volume{Class: "other", ID: "u/x"}); !errors.Is(err, kplugin.ErrUnsupported) {
-		t.Fatalf("another class: %v", err)
+	p := New(testConfig(t), run)
+	other := vol("u/x", 1<<30)
+	other.Class = "other"
+	if _, err := p.EnsureVolume(ctx, other); !errors.Is(err, driver.ErrUnsupported) {
+		t.Fatalf("another driver: %v", err)
 	}
-	if _, err := p.EnsureVolume(ctx, kplugin.Volume{Class: "juicefs", ID: "../x"}); err == nil {
+	if _, err := p.EnsureVolume(ctx, vol("../x", 1<<30)); err == nil {
 		t.Fatal("a bad ID")
 	}
-	if _, err := p.AttachVolume(ctx, kplugin.Attachment{Class: "juicefs", Handle: "volumes/u/x"}); !errors.Is(err, kplugin.ErrUnsupported) {
+	if _, err := p.AttachVolume(ctx, ksi.Attachment{Class: Driver, Handle: "volumes/u/x"}); !errors.Is(err, driver.ErrUnsupported) {
 		t.Fatalf("attach: %v", err)
 	}
-	if err := p.DeleteVolume(ctx, kplugin.VolumeRef{Class: "juicefs", Handle: "/etc"}); !errors.Is(err, kplugin.ErrNotFound) {
+	if err := p.DeleteVolume(ctx, ref("/etc")); !errors.Is(err, driver.ErrNotFound) {
 		t.Fatalf("delete a foreign handle: %v", err)
 	}
-	cfg := testConfig(t)
-	cfg.Classes[0].Credentials.MetaPassword = &SecretRef{Name: "gone", Key: "password"}
-	if _, err := New(cfg, run, testSecrets).EnsureVolume(ctx, kplugin.Volume{Class: "juicefs", ID: "u/x", SizeBytes: 1 << 30}); err == nil || !strings.Contains(err.Error(), "credential gone_password") {
-		t.Fatalf("a missing credential: %v", err)
+	bad := vol("u/x", 1<<30)
+	bad.Parameters = map[string]string{ParamMetadataURL: "postgres://juicefs:hunter2@db/jfs", ParamBucket: "b"}
+	if _, err := p.EnsureVolume(ctx, bad); err == nil || !strings.Contains(err.Error(), "password") || len(run.calls) != 0 {
+		t.Fatalf("a password in the metadata URL: %v (%v)", err, run.calls)
+	}
+	noParams := ref("volumes/u/x")
+	noParams.Parameters = nil
+	if err := p.DeleteVolume(ctx, noParams); err == nil || errors.Is(err, driver.ErrNotFound) {
+		t.Fatalf("a delete without the StorageClass's parameters: %v", err)
 	}
 }
 
 // The node side mounts the volume's folder (--subdir) where kevasod says, only below its volumes
-// folder, once; and unmounts only what is mounted.
+// folder, once, with the StorageClass's secret and cache size; and unmounts only what is mounted.
 func TestNodeMounts(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)
 	run := newFakeRunner()
 	run.formatted[testMeta] = true
-	n := NewNode(cfg, run, testSecrets)
+	n := NewNode(cfg, run)
 	path := filepath.Join(cfg.VolumesDir, "u1", "home")
-	m := kplugin.NodeMount{Class: "juicefs", Handle: "volumes/u1/home", ID: "u1/home", Path: path}
+	params := map[string]string{ParamMetadataURL: testMeta, ParamBucket: "b", ParamCacheSizeMiB: "2048"}
+	m := ksi.NodeMount{Class: Driver, Handle: "volumes/u1/home", ID: "u1/home", Path: path, Parameters: params, Secrets: testSecrets}
 	for i := 0; i < 2; i++ {
 		if err := n.MountVolume(ctx, m); err != nil {
 			t.Fatal(err)
@@ -270,20 +349,24 @@ func TestNodeMounts(t *testing.T) {
 	if run.count("mount") != 1 || run.mounts[path] != "volumes/u1/home" {
 		t.Fatalf("mounted once, its folder: %v %v", run.calls, run.mounts)
 	}
-	for _, bad := range []kplugin.NodeMount{
-		{Class: "juicefs", Handle: "volumes/u1/home", Path: "/etc"},
-		{Class: "juicefs", Handle: "volumes/u1/home", Path: cfg.VolumesDir},
-		{Class: "juicefs", Handle: "volumes/u1/home", Path: cfg.VolumesDir + "/../x"},
-		{Class: "juicefs", Handle: "volumes/u1/home", Path: "relative/x"},
-		{Class: "juicefs", Handle: "/", Path: path + "2"},
-		{Class: "other", Handle: "volumes/u1/home", Path: path + "2"},
+	if o := run.opts[path]; o.CacheSizeMiB != 2048 || o.CacheDir != filepath.Join(DefaultCacheDir, testKey(t)) || !slices.Contains(run.envs[0], "META_PASSWORD=s3cr3t-meta") {
+		t.Fatalf("mount options %+v, env %v", o, len(run.envs[0]))
+	}
+	for _, bad := range []ksi.NodeMount{
+		{Class: Driver, Handle: "volumes/u1/home", Path: "/etc", Parameters: params},
+		{Class: Driver, Handle: "volumes/u1/home", Path: cfg.VolumesDir, Parameters: params},
+		{Class: Driver, Handle: "volumes/u1/home", Path: cfg.VolumesDir + "/../x", Parameters: params},
+		{Class: Driver, Handle: "volumes/u1/home", Path: "relative/x", Parameters: params},
+		{Class: Driver, Handle: "/", Path: path + "2", Parameters: params},
+		{Class: "other", Handle: "volumes/u1/home", Path: path + "2", Parameters: params},
+		{Class: Driver, Handle: "volumes/u1/home", Path: path + "2"},
 	} {
 		if err := n.MountVolume(ctx, bad); err == nil {
 			t.Errorf("mounted %+v", bad)
 		}
 	}
 	for i := 0; i < 2; i++ {
-		if err := n.UnmountVolume(ctx, m); err != nil {
+		if err := n.UnmountVolume(ctx, ksi.NodeMount{Class: Driver, Handle: m.Handle, Path: path}); err != nil {
 			t.Fatal(err)
 		}
 	}

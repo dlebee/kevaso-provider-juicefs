@@ -13,14 +13,15 @@ type fakeRunner struct {
 	mu        sync.Mutex
 	formatted map[string]bool   // metadata URL → formatted
 	mounts    map[string]string // dir → subdir
-	quotas    map[string]int64  // metadata URL + path → GiB
+	opts      map[string]MountOptions
+	quotas    map[string]int64 // metadata URL + path → GiB
 	calls     []string
 	envs      [][]string
 	fail      map[string]error // by call name: status, format, mount, umount
 }
 
 func newFakeRunner() *fakeRunner {
-	return &fakeRunner{formatted: map[string]bool{}, mounts: map[string]string{}, quotas: map[string]int64{}, fail: map[string]error{}}
+	return &fakeRunner{formatted: map[string]bool{}, mounts: map[string]string{}, opts: map[string]MountOptions{}, quotas: map[string]int64{}, fail: map[string]error{}}
 }
 
 func (f *fakeRunner) record(env []string, call string, args ...any) error {
@@ -58,6 +59,7 @@ func (f *fakeRunner) Mount(_ context.Context, fs FS, dir string, o MountOptions)
 		return fmt.Errorf("juicefs mount: database is not formatted")
 	}
 	f.mounts[dir] = o.Subdir
+	f.opts[dir] = o
 	return nil
 }
 

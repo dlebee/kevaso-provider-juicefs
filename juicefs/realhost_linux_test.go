@@ -69,7 +69,7 @@ func run(cwd string, args ...string) (string, error) {
 	return b.String(), err
 }
 
-// mount mounts fs at dir with the provider's arguments, in the background (as the plugin does),
+// mount mounts fs at dir with the provider's arguments, in the background (as the node side does),
 // and unmounts it when the test ends.
 func mount(t *testing.T, fs FS, dir string, o MountOptions) {
 	t.Helper()
@@ -118,7 +118,7 @@ func waitMounted(t *testing.T, dir string) {
 	t.Fatalf("%s never mounted", dir)
 }
 
-// K-052 (suspected): a silo's mount is a sub-folder of the class's file system (--subdir) with
+// K-052 (suspected): a silo's mount is a sub-folder of the StorageClass's file system (--subdir) with
 // JuiceFS's own files renamed .jfs.* and hidden from listings (--prefix-internal --hide-internal),
 // but the control file is still there by name. If it answers about inodes outside the sub-folder,
 // root in a silo reaches a sibling volume. This test asks it, from volume a's mount, about a file
