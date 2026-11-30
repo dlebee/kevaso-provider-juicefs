@@ -925,8 +925,8 @@ func (h *harness) initCP(cp linodetest.Machine, name string) {
 
 func (h *harness) addWorker(m linodetest.Machine, name, runtime string) {
 	h.t.Helper()
-	h.t.Log(h.c.MustKvoadm(append([]string{"host", "add", "root@" + m.Public, "--kevasod", h.kevasod, "--name", name,
-		"--install", "worker", "--runtime", runtime, "--region", h.b.Region}, h.b.SSHFlags()...)...))
+	h.t.Log(h.c.MustKvoadm(append([]string{"worker", "install", "--host", name + "=root@" + m.Public, "--kevasod", h.kevasod,
+		"--runtime", runtime, "--region", h.b.Region}, h.b.SSHFlags()...)...))
 }
 
 func (h *harness) pluginInstall(m linodetest.Machine, args ...string) {
