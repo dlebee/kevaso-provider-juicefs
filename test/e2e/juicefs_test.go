@@ -153,8 +153,19 @@ func TestJuiceFS(t *testing.T) {
 		}
 	}
 	allowed := []string{db.Private, cp.Private, w1.Private, w2.Private}
-	out, err := b.SSHIn(ctx, db, cred["access-key"]+"\n"+cred["secret-key"]+"\n"+cred["meta-password"]+"\n",
-		backendsScript(db.Private, allowed))
+	// A fresh Linode's sshd can still reset a connection before the login: then the script never
+	// ran, and trying again is safe. Any other failure is the script's.
+	var out string
+	var err error
+	for try := 1; ; try++ {
+		out, err = b.SSHIn(ctx, db, cred["access-key"]+"\n"+cred["secret-key"]+"\n"+cred["meta-password"]+"\n",
+			backendsScript(db.Private, allowed))
+		if err == nil || try == 3 || !strings.Contains(out, "kex_exchange_identification") {
+			break
+		}
+		t.Logf("backends: SSH reset before the login (%s), trying again", strings.TrimSpace(out))
+		time.Sleep(10 * time.Second)
+	}
 	if err != nil {
 		t.Fatalf("backends: %v\n%s", err, out)
 	}
