@@ -350,6 +350,15 @@ func (p *Provider) fsLock(key string) *sync.Mutex {
 // root returns the file system's root, mounted: the file system is formatted first if it never
 // was, and only then (a file system that's there is never formatted again).
 func (p *Provider) root(ctx context.Context, fs Params) (string, error) {
+	return p.mountRoot(ctx, fs, true)
+}
+
+// errNotFormatted: the file system was never formatted (mountRoot without format).
+var errNotFormatted = errors.New("the file system was never formatted")
+
+// mountRoot is root; with format false, a file system that was never formatted is left so, and
+// the answer is errNotFormatted (a read makes nothing).
+func (p *Provider) mountRoot(ctx context.Context, fs Params, format bool) (string, error) {
 	ctx, cancel := bound(ctx, p.CallTimeout)
 	defer cancel()
 	key := fs.Key()
@@ -368,6 +377,9 @@ func (p *Provider) root(ctx context.Context, fs Params) (string, error) {
 	formatted, err := p.Run.Status(ctx, fs.FS)
 	if err != nil {
 		return "", timedOut(ctx, "juicefs status", err)
+	}
+	if !formatted && !format {
+		return "", fmt.Errorf("file system %s: %w", fs.Name, errNotFormatted)
 	}
 	if !formatted {
 		if err := p.Run.Format(ctx, fs.FS); err != nil {
@@ -454,6 +466,45 @@ func (p *Provider) AttachVolume(context.Context, ksi.Attachment) (ksi.Attachment
 // DetachVolume implements ksi.Controller: never, for a mount driver.
 func (p *Provider) DetachVolume(context.Context, ksi.Attachment) error {
 	return fmt.Errorf("juicefs volumes are mounted by the node side: %w", driver.ErrUnsupported)
+}
+
+// GetVolume implements ksi.Controller: the volume's folder, if it's there. It only reads: a file
+// system that was never formatted stays so (no volume: NotFound), and no folder is made. A folder
+// being deleted answers InProgress, never found.
+func (p *Provider) GetVolume(ctx context.Context, ref ksi.VolumeRef) (ksi.VolumeStatus, error) {
+	if err := checkHandle(ref.Handle); err != nil {
+		return ksi.VolumeStatus{}, err
+	}
+	if err := driverOf(ref.Class); err != nil {
+		return ksi.VolumeStatus{}, err
+	}
+	fs, err := ParamsFrom(ref.Parameters, ref.Secrets)
+	if err != nil {
+		return ksi.VolumeStatus{}, err
+	}
+	root, err := p.mountRoot(ctx, fs, false)
+	if errors.Is(err, errNotFormatted) {
+		return ksi.VolumeStatus{}, fmt.Errorf("volume %s: %w (%v)", ref.Handle, driver.ErrNotFound, err)
+	}
+	if err != nil {
+		return ksi.VolumeStatus{}, err
+	}
+	p.mu.Lock()
+	_, busy := p.deleting[fs.Key()+"/"+ref.Handle]
+	p.mu.Unlock()
+	if busy {
+		return ksi.VolumeStatus{}, fmt.Errorf("volume %s is being deleted: %w", ref.Handle, driver.ErrInProgress)
+	}
+	fi, err := os.Lstat(filepath.Join(root, filepath.FromSlash(ref.Handle)))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return ksi.VolumeStatus{}, fmt.Errorf("volume %s: %w", ref.Handle, driver.ErrNotFound)
+	case err != nil:
+		return ksi.VolumeStatus{}, err
+	case !fi.IsDir():
+		return ksi.VolumeStatus{}, fmt.Errorf("volume %s isn't a folder: %w", ref.Handle, driver.ErrNotFound)
+	}
+	return ksi.VolumeStatus{Handle: ref.Handle}, nil
 }
 
 // DeleteVolume implements ksi.Controller: removes the volume's folder, in the background (a big
