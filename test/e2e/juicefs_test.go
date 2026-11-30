@@ -218,6 +218,8 @@ func TestJuiceFS(t *testing.T) {
 		Serve:    cp,
 		Workers:  []string{"w1", "w2"},
 	})
+	// The Provider has no secret of its own, so nothing has made kevaso-system yet.
+	cl.c.MustKvo("apiVersion: kevaso/v1\nkind: Namespace\nmetadata: { name: kevaso-system }\n", "apply", "-f", "-")
 	create := []string{"create", "secret", "juicefs", "-n", "kevaso-system"}
 	for _, k := range []string{"access-key", "secret-key", "meta-password"} {
 		create = append(create, "--from-file", k+"="+filepath.Join(creds, k))
