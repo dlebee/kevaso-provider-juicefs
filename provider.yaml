@@ -12,6 +12,7 @@ spec:
   # volumesDir (the node side mounts only below it, default /var/lib/kevaso/volumes) and
   # juicefsBinary (default juicefs, on PATH).
   nodeSide:
+    runtime: process   # a hardened systemd unit (openshell: an OpenShell sandbox, refused for now)
     # Its mounts must be the host's: kevasod, the container runtimes and virtiofsd use them.
     needs:
       root: true
@@ -22,6 +23,7 @@ spec:
     - {os: linux, arch: amd64, url: "@BASE_URL@/kevaso-provider-juicefs-linux-amd64", sha256: "@SHA256_LINUX_AMD64@"}
     - {os: linux, arch: arm64, url: "@BASE_URL@/kevaso-provider-juicefs-linux-arm64", sha256: "@SHA256_LINUX_ARM64@"}
   controllerSide:
+    runtime: process
     # It mounts each file system's root privately, in its state folder, to make and remove volumes' folders.
     placement: {on: workers}
     needs:
