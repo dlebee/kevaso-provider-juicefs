@@ -1,28 +1,32 @@
 //go:build e2e
 
-// Package e2e runs the juicefs storage class on real Linodes: one Linode runs the backends (a
-// Postgres metadata database and a SeaweedFS bucket, reachable from the cluster's machines only),
-// one is the control plane and two are docker workers. The provider is installed with kvo as a
-// Provider (this repo's provider.yaml, its build served from the control plane), the file system
-// as a StorageClass with its secret in kevaso-system, and a container silo with a juicefs volume is formatted,
-// mounted, sized, moved, and after its host is powered off moved by hand, cut off from its metadata
-// database, and deleted.
+// Package e2e runs the juicefs storage class on real Linodes, set up the way a user would: one
+// Linode is the control plane and three are docker workers. JuiceFS's metadata database is
+// Postgres, the official image, running as a Kevaso silo on the worker db with a local volume and a
+// HostPort service on db's private address, open to the cluster's machines only. Its bucket
+// is Linode Object Storage: a bucket made for the run, with a key that reaches that bucket only.
+// The provider is installed with kvo as a Provider (this repo's provider.yaml, its build served
+// from the control plane), the file system as a StorageClass with its secret in kevaso-system, and
+// a container silo with a juicefs volume on w1 or w2 is formatted, mounted, sized, moved, and after
+// its host is powered off moved by hand, cut off from its metadata database, and deleted.
 //
 // It costs money and needs a token, so it only runs when asked:
 //
 //	KEVASO_LINODE_TOKEN_FILE=~/linode-token.txt go test -tags e2e -count=1 -v -timeout 100m -run TestJuiceFS ./test/e2e/
 //
-// Everything it makes is labelled and tagged kvt-jfs-RUN and deleted at the end, also when it
-// fails; KEVASO_E2E_KEEP=1 keeps a failed run's machines. The machines and sweeps are the Linode
-// provider's linodetest bed; TestSweep deletes what a dead run left:
+// Everything it makes (the Linodes, the bucket and its key) is labelled kvt-jfs-RUN and deleted at
+// the end, also when it fails (the bucket emptied first); KEVASO_E2E_KEEP=1 keeps a failed run's.
+// The machines and sweeps are the Linode provider's linodetest bed; TestSweep deletes what a dead
+// run left:
 //
 //	KEVASO_E2E_SWEEP=kvt-jfs- KEVASO_LINODE_TOKEN_FILE=~/linode-token.txt go test -tags e2e -run TestSweep ./test/e2e/
 //
+// The bucket's region is KEVASO_E2E_OBJ_REGION, us-ord by default: the Linodes' region,
+// ca-central, has no Object Storage.
+//
 // Why Postgres for the metadata (not Redis): it's the engine research E029 ran the outage test
-// against, it's durable on disk with no tuning (Redis needs appendonly and noeviction set to be a
-// safe JuiceFS engine), and stopping it is the same systemctl stop. Why SeaweedFS for the bucket:
-// MinIO's community binaries are gone and Garage publishes no checksums (E029); SeaweedFS's GitHub
-// releases carry digests.
+// against, and it's durable on disk with no tuning (Redis needs appendonly and noeviction set to
+// be a safe JuiceFS engine).
 package e2e
 
 import (
@@ -32,6 +36,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -48,7 +53,9 @@ import (
 const (
 	prefix         = "kvt-jfs-"
 	juicefsVersion = "1.4.2"
-	seaweedVersion = "4.53"
+	pgImage        = "docker.io/library/postgres:16"      // the official image
+	pgNS           = "jfs-meta"                           // the metadata database's namespace
+	pgDown         = "/tmp/kvt-down"                      // in the database's silo: while it exists, Postgres stays stopped
 	unit           = "kevaso-provider-juicefs-controller" // the Provider's sides, one unit each
 	nodeUnit       = "kevaso-provider-juicefs-node"
 	credDir        = "/root/kvt-jfs" // the run's credentials on the machines the test runs juicefs on (root only)
@@ -65,6 +72,7 @@ type silo struct {
 	Status struct {
 		Phase      string      `json:"phase"`
 		Host       string      `json:"host"`
+		SiloIP     string      `json:"siloIP"`
 		Movable    string      `json:"movable"`
 		MovingFrom string      `json:"movingFrom"`
 		Conditions []condition `json:"conditions"`
@@ -106,7 +114,9 @@ func TestJuiceFS(t *testing.T) {
 		t.Skip("KEVASO_LINODE_TOKEN_FILE not set: this test creates real Linodes")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 95*time.Minute)
-	defer cancel()
+	// Cancelled after every other cleanup (the first registered runs last): the failure
+	// diagnostics run kvo with it.
+	t.Cleanup(cancel)
 	b := linodetest.NewBed(t, tokenFile, prefix)
 	// One run at a time: a dead run's machines are swept first (TestSweep).
 	if left, _, _, _, err := b.Owned(ctx, func(label string, _ []string) bool { return strings.HasPrefix(label, prefix) }); err != nil {
@@ -124,7 +134,6 @@ func TestJuiceFS(t *testing.T) {
 	cl := newHarness(ctx, t, b)
 	plugin := cl.kit.Build("kevaso-provider-juicefs", "kevaso.com/provider-juicefs/cmd/kevaso-provider-juicefs", "linux", "")
 	manifest, _ := filepath.Abs("../../provider.yaml")
-	kvo := func(args ...string) string { t.Helper(); return cl.c.MustKvo("", args...) }
 	get := func(name string) silo {
 		var s silo
 		cl.get(&s, "silo", name, ns)
@@ -132,73 +141,144 @@ func TestJuiceFS(t *testing.T) {
 	}
 	report := func(step, f string, a ...any) { t.Logf("STEP %s PASS: %s", step, fmt.Sprintf(f, a...)) }
 
-	// 1. Four Linodes: the backends, a control plane, two docker workers.
+	// 1. Four Linodes: a control plane and three docker workers: w1 and w2 for the silo with the
+	// juicefs volume, db for its metadata database.
 	ms := b.CreateAll(ctx, "db", "cp", "w1", "w2")
 	db, cp, w1, w2 := ms["db"], ms["cp"], ms["w1"], ms["w2"]
 	workers := map[string]linodetest.Machine{"w1": w1, "w2": w2}
+	// The Provider's controller side runs on any worker (provider.yaml: placement on workers), db too.
+	anyWorker := map[string]linodetest.Machine{"w1": w1, "w2": w2, "db": db}
 	t.Cleanup(func() {
-		cl.diagnose(map[string]linodetest.Machine{"cp": cp, "w1": w1, "w2": w2}, unit, nodeUnit)
+		cl.diagnose(map[string]linodetest.Machine{"cp": cp, "w1": w1, "w2": w2, "db": db}, unit, nodeUnit)
 		if t.Failed() {
-			out, _ := b.SSH(context.Background(), db, "systemctl --no-pager status postgresql@16-main kvt-weed | head -20; journalctl -u kvt-weed -n 20 --no-pager")
-			t.Logf("── db ──\n%s", out)
+			out, _ := cl.c.Kvo("", "describe", "silo", "pg", "-n", pgNS)
+			t.Logf("── kvo describe silo pg -n %s ──\n%s", pgNS, out)
+			out, _ = b.SSH(context.Background(), db, "nft list ruleset 2>&1 | grep -n -i -e 5432 -e dnat | head -20")
+			t.Logf("── db's rules for 5432 ──\n%s", out)
+			out, _ = b.SSH(context.Background(), db, "docker logs --tail 30 $(docker ps -aq --filter label=kevaso.com/name=pg | head -1) 2>&1")
+			t.Logf("── pg's container on db ──\n%s", out)
 		}
 	})
 
-	// Per-run credentials, generated here, kept in files only (never printed).
+	// The bucket: Linode Object Storage, made for this run, and a key that reaches it only.
+	store := b.CreateObjectStore(ctx, t, objRegion())
+	bucket := store.Endpoint
+	if resp, err := http.Get(bucket + "/"); err != nil {
+		t.Fatalf("the bucket: %v", err)
+	} else if _ = resp.Body.Close(); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("an anonymous request to the bucket: HTTP %d, want 403", resp.StatusCode)
+	}
+	// Per-run credentials (the key's pair, and the database's password generated here), kept in
+	// files only (never printed).
 	creds := t.TempDir()
-	cred := map[string]string{"access-key": secret(10), "secret-key": secret(20), "meta-password": secret(18)}
+	cred := map[string]string{"access-key": store.AccessKey, "secret-key": store.SecretKey, "meta-password": secret(18)}
 	for n, v := range cred {
 		if err := os.WriteFile(filepath.Join(creds, n), []byte(v+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	allowed := []string{db.Private, cp.Private, w1.Private, w2.Private}
-	// A fresh Linode's sshd can still reset a connection before the login: then the script never
-	// ran, and trying again is safe. Any other failure is the script's.
-	var out string
-	var err error
-	for try := 1; ; try++ {
-		out, err = b.SSHIn(ctx, db, cred["access-key"]+"\n"+cred["secret-key"]+"\n"+cred["meta-password"]+"\n",
-			backendsScript(db.Private, allowed))
-		if err == nil || try == 3 || !strings.Contains(out, "kex_exchange_identification") {
-			break
-		}
-		t.Logf("backends: SSH reset before the login (%s), trying again", strings.TrimSpace(out))
-		time.Sleep(10 * time.Second)
-	}
-	if err != nil {
-		t.Fatalf("backends: %v\n%s", err, out)
-	}
-	t.Log(lastLines(out, 8))
-	meta := "postgres://juicefs@" + db.Private + ":5432/juicefs"
-	bucket := "http://" + db.Private + ":8333/jfs"
-	// Not reachable from the internet (this machine), only from the cluster's private addresses;
-	// and the bucket refuses anonymous requests even from there.
-	// Postgres is 5432. `weed server -s3 -s3.port=8333` (no other port flags) listens on the
-	// volume server's 8080, the filer's 8888 and the master's 9333, each with its gRPC port
-	// 10000 higher (18080, 18888, 19333), on S3's 8333 and its gRPC 18333, and on 8181 and 9101.
-	for _, port := range []string{"5432", "8080", "8181", "8333", "8888", "9101", "9333", "18080", "18333", "18888", "19333"} {
-		if c, err := net.DialTimeout("tcp", db.Public+":"+port, 5*time.Second); err == nil {
-			_ = c.Close()
-			t.Fatalf("the backends' port %s answers on the public address", port)
-		}
-		if c, err := net.DialTimeout("tcp", db.Private+":"+port, 3*time.Second); err == nil {
-			_ = c.Close() // only when this machine is on Linode's private network
-			t.Fatalf("the backends' port %s answers this machine on the private address", port)
-		}
-	}
-	linodetest.Eventually(t, "an anonymous request to the bucket from w1 refused", time.Minute, func() (bool, string) {
-		out, err := b.SSH(ctx, w1, "curl -s -o /dev/null -w '%{http_code}' "+bucket+"/")
-		return strings.TrimSpace(out) == "403", fmt.Sprintf("HTTP %q %v", out, err)
-	})
-	report("1", "backends on %s: Postgres 16 (metadata) and SeaweedFS %s (S3), listening on the private address only, "+
-		"firewalled to the cluster's 4 private addresses, closed from the internet, bucket refuses anonymous requests", db.Label, seaweedVersion)
 
-	// The cluster, and juicefs on every machine that mounts.
+	// The cluster. w1 and w2 carry the label the juicefs silos are placed by; db carries the
+	// database.
 	cl.initCP(cp, "cp")
 	cl.addWorker(w1, "w1", "docker")
 	cl.addWorker(w2, "w2", "docker")
-	for _, m := range []linodetest.Machine{cp, w1, w2} {
+	cl.addWorker(db, "db", "docker")
+	kvo := func(args ...string) string { t.Helper(); return cl.c.MustKvo("", args...) }
+	kvo("label", "host", "w1", "jfs=apps")
+	kvo("label", "host", "w2", "jfs=apps")
+
+	// Postgres, as a user runs it on Kevaso: the official image in a silo on db, its data on a
+	// local volume, its password a secret delivered as a file, port 5432 open on db's private
+	// address to the cluster's other machines only (a HostPort service). Its command starts the
+	// image's entrypoint unless pgDown exists: the test's switch for stopping the database (step 7).
+	cl.c.MustKvo("apiVersion: kevaso/v1\nkind: Namespace\nmetadata: { name: "+pgNS+" }\n", "apply", "-f", "-")
+	kvo("create", "secret", "pg", "-n", pgNS, "--from-file", "password="+filepath.Join(creds, "meta-password"))
+	run := "export POSTGRES_USER=juicefs POSTGRES_DB=juicefs POSTGRES_PASSWORD_FILE=/run/secrets/pg/password PGDATA=/var/lib/postgresql/data/pgdata; " +
+		"trap 'kill -INT ${p:-0} 2>/dev/null; wait ${p:-0}; exit 0' TERM INT; " +
+		"while :; do if [ -e " + pgDown + " ]; then sleep 1; continue; fi; docker-entrypoint.sh postgres & p=$!; wait $p; done"
+	// Every machine that uses the database: cp (the test's juicefs commands), w1 and w2 (the node
+	// sides), and db itself (the controller side runs on any worker, and a host reaches its own
+	// silo's host port only as a listed source).
+	sources := []string{cp.Private + "/32", w1.Private + "/32", w2.Private + "/32", db.Private + "/32"}
+	cl.c.MustKvo(fmt.Sprintf(`apiVersion: kevaso/v1
+kind: Grant
+metadata: { name: pg, namespace: %[1]s }
+spec:
+  secrets:
+    - { name: pg, key: password, deliver: file, path: /run/secrets/pg/password }
+---
+apiVersion: kevaso/v1
+kind: Silo
+metadata: { name: pg, namespace: %[1]s }
+spec:
+  runtime: docker
+  container:
+    image: %[2]s
+    command: [sh, -c, %[3]q]
+  resources: { cpu: 1, memory: 512Mi }
+  placement: { hostSelector: { kevaso.com/hostname: db } }
+  grants: [pg]
+  volumes:
+    - { name: data, size: 2Gi, mountPath: /var/lib/postgresql/data }
+  ports: [{ name: pg, port: 5432 }]
+  services:
+    - type: HostPort
+      hostPort: { worker: internal }
+      ports: [{ port: pg, sources: [%[4]s] }]
+`, pgNS, pgImage, run, strings.Join(sources, ", ")), "apply", "-f", "-")
+	pg := func(script string) (string, error) {
+		return cl.c.Kvo("", "exec", "silo", "pg", "-n", pgNS, "--", "sh", "-c", script)
+	}
+	ready := "i=0; until pg_isready -q -h 127.0.0.1 -U juicefs; do i=$((i+1)); [ $i -lt 300 ] || exit 1; sleep 0.2; done"
+	linodetest.Eventually(t, "Postgres answering in silo pg on db", 10*time.Minute, func() (bool, string) {
+		var p silo
+		cl.get(&p, "silo", "pg", pgNS)
+		if p.Status.Phase != "Running" {
+			return false, fmt.Sprintf("%+v", p.Status)
+		}
+		out, err := pg(ready)
+		return err == nil, fmt.Sprintf("on %s: %v %s", p.Status.Host, err, lastLines(out, 2))
+	})
+	if out, err := pg("psql -q -U juicefs -d juicefs -c 'CREATE DATABASE juicefs_fresh'"); err != nil {
+		t.Fatalf("CREATE DATABASE juicefs_fresh: %v %s", err, out)
+	}
+	pgVersion, _ := pg("postgres --version")
+	meta := "postgres://juicefs@" + db.Private + ":5432/juicefs"
+	// Open from the cluster's machines, on db's private address; closed on its public one.
+	linodetest.Eventually(t, "port 5432 on db's private address from w1", 2*time.Minute, func() (bool, string) {
+		out, err := b.SSH(ctx, w1, "timeout 5 bash -c '</dev/tcp/"+db.Private+"/5432' && echo open")
+		return err == nil && strings.Contains(out, "open"), fmt.Sprintf("%v %s", err, out)
+	})
+	if c, err := net.DialTimeout("tcp", db.Public+":5432", 5*time.Second); err == nil {
+		_ = c.Close()
+		t.Fatalf("Postgres answers on db's public address")
+	}
+	// On db itself, a process that isn't Kevaso's agent (this root shell) reaches Postgres
+	// through its host port (db is a listed source), never by the silo's own address.
+	var pgSilo silo
+	cl.get(&pgSilo, "silo", "pg", pgNS)
+	dial := func(addr string) string {
+		out, _ := b.SSH(ctx, db, "timeout 5 bash -c '</dev/tcp/"+addr+"/5432' 2>/dev/null && echo open || echo shut")
+		return strings.TrimSpace(out)
+	}
+	if got := dial(db.Private); got != "open" {
+		t.Fatalf("from db, its own host port %s:5432: %s", db.Private, got)
+	}
+	if pgSilo.Status.SiloIP == "" {
+		t.Fatalf("silo pg has no silo IP: %+v", pgSilo.Status)
+	}
+	if got := dial(pgSilo.Status.SiloIP); got != "shut" {
+		t.Fatalf("from db, a host process reached silo pg by its own address %s: %s", pgSilo.Status.SiloIP, got)
+	}
+	report("1", "the bucket %s in %s (Linode Object Storage, a key limited to it, anonymous requests refused); Postgres (%s, %s) in silo pg on db "+
+		"with a local volume, its password a file secret, 5432 a HostPort service on db's private address for cp, w1, w2 and db, closed on its public address; "+
+		"on db, a host process reaches it through the host port and not by its silo IP %s",
+		store.Label, store.Region, pgImage, strings.TrimSpace(pgVersion), pgSilo.Status.SiloIP)
+
+	// juicefs on every machine that mounts: the node sides' w1 and w2, the controller side's any
+	// worker, and cp for the test's own juicefs commands.
+	for _, m := range []linodetest.Machine{cp, w1, w2, db} {
 		out := cl.mustSSH(ctx, m, installJuiceFS())
 		t.Logf("%s: %s", m.Label, lastLines(out, 1))
 		// The test's own copy of the credentials, for its juicefs commands and the leak check (the
@@ -253,7 +333,7 @@ spec:
 			t.Fatal(err)
 		}
 		for _, h := range hs {
-			if m, ok := workers[h.Host]; ok && h.Side == "controller" && h.Active {
+			if m, ok := anyWorker[h.Host]; ok && h.Side == "controller" && h.Active {
 				return m
 			}
 		}
@@ -313,11 +393,11 @@ spec:
 
 	// 3. A docker silo with a juicefs volume.
 	objects := func(p string) int {
-		out, err := b.SSH(ctx, db, "curl -sf -K /etc/kvt-jfs/curl.conf '"+"http://"+db.Private+":8333/jfs?list-type=2&max-keys=1000&prefix="+p+"'")
+		names, err := b.Objects(ctx, store.Region, store.Label, p)
 		if err != nil {
-			t.Fatalf("listing the bucket: %v %s", err, out)
+			t.Fatalf("listing the bucket: %v", err)
 		}
-		return strings.Count(out, "<Key>")
+		return len(names)
 	}
 	apply := func(size string) {
 		t.Helper()
@@ -334,6 +414,7 @@ spec:
     image: docker.io/library/alpine:3.20
     command: [sh, -c, "trap 'exit 0' TERM; while :; do sleep 3600 & wait; done"]
   resources: { cpu: 1, memory: 256Mi }
+  placement: { hostSelector: { jfs: apps } }
   availability: { onHostLoss: Recreate }
   volumes:
     - { name: data, class: juicefs, size: `+size+`, mountPath: /data }
@@ -450,8 +531,8 @@ spec:
 	// old host unmounts it before the new one mounts.
 	from := s.Status.Host
 	to := map[string]string{"w1": "w2", "w2": "w1"}[from]
-	if !strings.HasPrefix(s.Status.Movable, "yes: any worker") {
-		t.Errorf("status.movable: %q, want yes: any worker", s.Status.Movable)
+	if want := "yes: workers labelled jfs=apps"; s.Status.Movable != want { // its placement: w1 and w2
+		t.Errorf("status.movable: %q, want %s", s.Status.Movable, want)
 	}
 	t.Log(kvo("move", "silo", "data", "-n", ns, "--to", to, "--recreate"))
 	linodetest.Eventually(t, "data running on "+to, 8*time.Minute, func() (bool, string) {
@@ -586,8 +667,22 @@ spec:
 		return strings.Join(said, "; ")
 	}
 	// outage stops Postgres for d, watching the silo's status; it says what the silo's writes did.
+	// stopPG and startPG stop and start Postgres in its silo, and say when (db's clock), once it is
+	// stopped or answers again.
+	pgDo := func(what, script string) string {
+		t.Helper()
+		out, err := pg(script)
+		if err != nil {
+			t.Fatalf("%s Postgres: %v %s", what, err, lastLines(out, 3))
+		}
+		return out
+	}
+	stopPG := func() string {
+		return pgDo("stopping", "touch "+pgDown+" && gosu postgres pg_ctl -D /var/lib/postgresql/data/pgdata -m fast -w stop >/dev/null && date +%s")
+	}
+	startPG := func() string { return pgDo("starting", "rm -f "+pgDown+"; "+ready+"; date +%s") }
 	outage := func(d time.Duration) (stopAt, startAt int64, seen []condition, phases []string) {
-		stopAt = unixOf(cl.mustSSH(ctx, db, "systemctl stop postgresql && date +%s"))
+		stopAt = unixOf(stopPG())
 		for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(4 * time.Second) {
 			x := get("data")
 			if x.Metadata.UID == "" {
@@ -600,7 +695,7 @@ spec:
 				phases = append(phases, x.Status.Phase)
 			}
 		}
-		startAt = unixOf(cl.mustSSH(ctx, db, "systemctl start postgresql && date +%s"))
+		startAt = unixOf(startPG())
 		linodetest.Eventually(t, "the silo's writes going again", 3*time.Minute, func() (bool, string) { return okSince(startAt), "" })
 		linodetest.Eventually(t, "VolumesResponding back to True", 2*time.Minute, func() (bool, string) {
 			c := get("data").cond("VolumesResponding")
@@ -641,9 +736,9 @@ spec:
 	report("7", "Postgres down %ds: a write waited %ds with no error and finished %ds after it was back; phase %v throughout; status: VolumesResponding=False %s %q; True again after",
 		startAt-stopAt, longest.end-longest.start, longest.end-startAt, phases, first.Reason, first.Message)
 	// 7b. Longer than the client's retries: calls fail, and the status says so.
-	cl.mustSSH(ctx, db, "systemctl stop postgresql")
+	stopPG()
 	status, _ := b.SSHIn(ctx, cp, "", metaPW+"timeout 30 juicefs status "+meta+" 2>&1 | tail -2; echo \"exit ${PIPESTATUS[0]}\"")
-	cl.mustSSH(ctx, db, "systemctl start postgresql")
+	startPG()
 	if !strings.Contains(status, "connection refused") || strings.Contains(status, "exit 0") {
 		t.Errorf("juicefs status with the database down: %q (want an error saying so)", status)
 	}
@@ -705,6 +800,7 @@ spec:
     image: docker.io/library/alpine:3.20
     command: [sh, -c, "trap 'exit 0' TERM; while :; do sleep 3600 & wait; done"]
   resources: { cpu: 1, memory: 128Mi }
+  placement: { hostSelector: { jfs: apps } }
   volumes:
     - { name: keep, class: juicefs, size: 1Gi, mountPath: /keep }
 `, "apply", "-f", "-")
@@ -758,72 +854,13 @@ func TestSweep(t *testing.T) {
 	linodetest.SweepFamily(t, sweep, tokenFile)
 }
 
-// backendsScript sets up Postgres and SeaweedFS on the backends machine, listening on priv only,
-// firewalled to the allowed addresses; it reads the bucket's key pair and the metadata password
-// from stdin (one per line).
-func backendsScript(priv string, allowed []string) string {
-	hba := ""
-	for _, ip := range allowed {
-		hba += "echo 'host juicefs,juicefs_fresh juicefs " + ip + "/32 scram-sha-256' >> $C/pg_hba.conf; "
+// objRegion is where the run's bucket is: KEVASO_E2E_OBJ_REGION, or us-ord (the Linodes' region,
+// ca-central, has no Object Storage).
+func objRegion() string {
+	if r := os.Getenv("KEVASO_E2E_OBJ_REGION"); r != "" {
+		return r
 	}
-	return `set -euo pipefail
-read -r AK; read -r SK; read -r MP; export AK SK
-S=/etc/kvt-jfs; install -d -m 700 $S; umask 077
-# The firewall first: from the internet only SSH; from the cluster's private addresses, the rest.
-nft -f - <<EOF
-table inet kvtjfs {
-  chain input {
-    type filter hook input priority 0; policy drop;
-    iif lo accept
-    ct state established,related accept
-    ip saddr { ` + strings.Join(allowed, ", ") + ` } accept
-    tcp dport 22 accept
-    icmp type echo-request accept
-  }
-}
-EOF
-export DEBIAN_FRONTEND=noninteractive
-apt-get install -y -q postgresql >/dev/null 2>&1 || { apt-get update -q >/dev/null && apt-get install -y -q postgresql >/dev/null; }
-PGV=$(ls /etc/postgresql); C=/etc/postgresql/$PGV/main
-echo "listen_addresses = 'localhost,` + priv + `'" >> $C/postgresql.conf
-` + hba + `
-systemctl restart postgresql
-runuser -u postgres -- psql -q -c "CREATE ROLE juicefs LOGIN"
-printf "ALTER ROLE juicefs PASSWORD '%s';\n" "$MP" | runuser -u postgres -- psql -q
-runuser -u postgres -- createdb -O juicefs juicefs
-runuser -u postgres -- createdb -O juicefs juicefs_fresh
-# SeaweedFS, checked against the digest GitHub publishes for the asset.
-cd /tmp
-python3 - > weed.sha <<'PY'
-import json, urllib.request
-r = json.load(urllib.request.urlopen("https://api.github.com/repos/seaweedfs/seaweedfs/releases/tags/` + seaweedVersion + `"))
-a = [a for a in r["assets"] if a["name"] == "linux_amd64.tar.gz"][0]
-print(a["digest"].split(":", 1)[1] + "  weed.tgz")
-PY
-curl -fsSL -o weed.tgz https://github.com/seaweedfs/seaweedfs/releases/download/` + seaweedVersion + `/linux_amd64.tar.gz
-sha256sum -c weed.sha
-tar -xzf weed.tgz weed && install -m 0755 weed /usr/local/bin/weed
-python3 - > $S/s3.json <<'PY'
-import json, os
-print(json.dumps({"identities": [{"name": "jfs", "credentials": [{"accessKey": os.environ["AK"], "secretKey": os.environ["SK"]}],
-  "actions": ["Admin", "Read", "Write", "List", "Tagging"]}]}))
-PY
-printf 'user = "%s:%s"\naws-sigv4 = "aws:amz:us-east-1:s3"\n' "$AK" "$SK" > $S/curl.conf
-mkdir -p /var/lib/weed
-cat > /etc/systemd/system/kvt-weed.service <<EOF
-[Unit]
-Description=SeaweedFS for the kvt-jfs test
-[Service]
-ExecStart=/usr/local/bin/weed server -dir=/var/lib/weed -ip=` + priv + ` -ip.bind=` + priv + ` -master.volumeSizeLimitMB=256 -volume.max=60 -s3 -s3.port=8333 -s3.config=$S/s3.json
-Restart=always
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl daemon-reload; systemctl enable --now kvt-weed >/dev/null 2>&1
-for i in $(seq 90); do curl -s -o /dev/null http://` + priv + `:8333/ && break; sleep 2; done
-curl -sf -o /dev/null -K $S/curl.conf -X PUT http://` + priv + `:8333/jfs
-echo "postgres $PGV, weed $(weed version 2>&1 | head -1): ready"
-`
+	return "us-ord"
 }
 
 // installJuiceFS installs the juicefs binary, checked against the digest GitHub publishes.
@@ -943,10 +980,12 @@ func (h *harness) initCP(cp linodetest.Machine, name string) {
 	}
 }
 
+// addWorker installs a worker as one is installed on Linode: its private address is its internal
+// IP (a HostPort service on worker: internal opens there), its public one its external IP.
 func (h *harness) addWorker(m linodetest.Machine, name, runtime string) {
 	h.t.Helper()
 	h.t.Log(h.c.MustKvoadm(append([]string{"worker", "install", "--host", name + "=root@" + m.Public, "--kevasod", h.kevasod,
-		"--runtime", runtime, "--region", h.b.Region}, h.b.SSHFlags()...)...))
+		"--runtime", runtime, "--region", h.b.Region, "--internal-ip", m.Private, "--external-ip", m.Public}, h.b.SSHFlags()...)...))
 }
 
 // diagnose logs, if the test failed, the machines' provider and kevasod journals and the cluster's
