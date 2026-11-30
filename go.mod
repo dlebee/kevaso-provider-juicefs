@@ -5,7 +5,7 @@ go 1.27
 toolchain go1.27.4
 
 require (
-	kevaso.com/core/sdk v0.0.0-20261113214534-56bce1f117ee
+	kevaso.com/core/sdk v0.0.0-20261130041003-d1477954a96d
 	kevaso.com/provider-linode v0.0.0-20261116051946-5845e14c1170
 )
 
@@ -22,8 +22,3 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/ini.v1 v1.67.2 // indirect
 )
-
-// Temporary: core's provider SDK isn't pushed yet. Swap these for a pushed version.
-replace kevaso.com/core/sdk => /private/tmp/claude-501/-Users-gluwadl-ai-sandbox-project-kevaso-core--claude-worktrees-release-pipeline-68bab1/1992324a-3b75-42d8-a89f-f620aca000d1/scratchpad/prov/sdk
-
-replace kevaso.com/core/api => /private/tmp/claude-501/-Users-gluwadl-ai-sandbox-project-kevaso-core--claude-worktrees-release-pipeline-68bab1/1992324a-3b75-42d8-a89f-f620aca000d1/scratchpad/prov/api
