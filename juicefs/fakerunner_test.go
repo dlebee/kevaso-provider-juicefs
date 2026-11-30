@@ -80,6 +80,15 @@ func (f *fakeRunner) Mounted(dir string) (bool, error) {
 	return ok, nil
 }
 
+func (f *fakeRunner) Quota(_ context.Context, fs FS, dir string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.record(fs.Env, "quota-get", dir); err != nil {
+		return 0, err
+	}
+	return f.quotas[fs.Metadata+dir], nil
+}
+
 func (f *fakeRunner) SetQuota(_ context.Context, fs FS, dir string, gib int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
