@@ -330,6 +330,7 @@ spec:
   parameters: { metadataURL: %q, bucket: %q }
   secretRef: { name: juicefs }
   reclaimPolicy: Delete   # a claim deleted deletes its volume's folder and objects
+  allowVolumeExpansion: true   # a claim's size may go up (ExpandVolume: its quota raised)
 `, meta, bucket), "apply", "-f", "-")
 	// The controller side runs on one worker: the active one.
 	activeController := func() linodetest.Machine {
@@ -535,17 +536,26 @@ spec:
 		t.Errorf("writing 1300 MiB into a 1 GiB volume: %v %q (want it refused)", err, lastLines(fill, 3))
 	}
 	kvo("exec", "silo", "data", "-n", ns, "--", "rm", "-f", "/data/fill")
-	// A claim's spec (its size) can't change (core b1425e6e): nothing grows a claimed volume yet.
-	if out, err := cl.c.Kvo(claim("data", "2Gi"), "apply", "-f", "-"); err == nil {
-		t.Errorf("claim data grown to 2Gi: accepted (%s), but nothing grows a claimed volume", firstLine(out))
-	} else {
-		t.Logf("STEP 4 SKIP (grow): a claim's size can't change: %s", firstLine(out))
+	// The claim grown, its class allowing it: the quota with it, with the silo running.
+	cl.c.MustKvo(claim("data", "2Gi"), "apply", "-f", "-")
+	linodetest.Eventually(t, "the quota grown to 2 GiB", 3*time.Minute, func() (bool, string) {
+		q := quota()
+		return regexp.MustCompile(`2(\.0)? ?GiB`).MatchString(q), q
+	})
+	time.Sleep(20 * time.Second) // the mounting client reloads quotas now and then
+	fill2, err := cl.c.Kvo("", "exec", "silo", "data", "-n", ns, "--", "sh", "-c", "dd if=/dev/zero of=/data/fill bs=1M count=1300 conv=fsync 2>&1 && rm /data/fill && echo ok")
+	if err != nil || !strings.Contains(fill2, "ok") {
+		t.Errorf("1300 MiB into the grown 2 GiB volume: %v %q", err, lastLines(fill2, 3))
 	}
 	if now := strings.TrimSpace(cl.mustSSH(ctx, host, "docker inspect -f '{{.Id}} {{.State.StartedAt}}' "+cid)); now != ctr {
-		t.Errorf("the refused resize restarted the silo: %q → %q", ctr, now)
+		t.Errorf("growing the claim restarted the silo: %q → %q", ctr, now)
+	}
+	// Never down: a smaller size is refused.
+	if out, err := cl.c.Kvo(claim("data", "1Gi"), "apply", "-f", "-"); err == nil {
+		t.Errorf("claim data shrunk to 1Gi: accepted (%s)", firstLine(out))
 	}
 	s = get("data")
-	report("4", "1Gi: %s; dd of 1300 MiB refused (%s) (status sizeBytes %d)",
+	report("4", "1Gi: %s; dd of 1300 MiB refused (%s); the claim grown to 2Gi (allowVolumeExpansion) grew the quota with the same container running, the same dd fit, and 1Gi again was refused (status sizeBytes %d)",
 		firstLine(grepLine(q1, "GiB")), lastLines(fill, 1), s.Status.Volumes[0].SizeBytes)
 
 	// 5a. A container's own files are not kept, so a plain move is refused. --recreate (the silo
