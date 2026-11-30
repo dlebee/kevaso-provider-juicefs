@@ -439,8 +439,8 @@ spec:
 	// old host unmounts it before the new one mounts.
 	from := s.Status.Host
 	to := map[string]string{"w1": "w2", "w2": "w1"}[from]
-	if s.Status.Movable != "Anywhere" {
-		t.Errorf("status.movable: %q, want Anywhere", s.Status.Movable)
+	if !strings.HasPrefix(s.Status.Movable, "yes: any worker") {
+		t.Errorf("status.movable: %q, want yes: any worker", s.Status.Movable)
 	}
 	t.Log(kvo("move", "silo", "data", "-n", ns, "--to", to, "--recreate"))
 	linodetest.Eventually(t, "data running on "+to, 8*time.Minute, func() (bool, string) {
