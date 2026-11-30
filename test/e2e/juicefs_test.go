@@ -202,6 +202,11 @@ func TestJuiceFS(t *testing.T) {
 	// silo's host port only as a listed source).
 	sources := []string{cp.Private + "/32", w1.Private + "/32", w2.Private + "/32", db.Private + "/32"}
 	cl.c.MustKvo(fmt.Sprintf(`apiVersion: kevaso/v1
+kind: VolumeClaim
+metadata: { name: pg-data, namespace: %[1]s }
+spec: { class: local, size: 2Gi }   # the host's own disk: made on db, where the silo is placed
+---
+apiVersion: kevaso/v1
 kind: Grant
 metadata: { name: pg, namespace: %[1]s }
 spec:
@@ -216,11 +221,11 @@ spec:
   container:
     image: %[2]s
     command: [sh, -c, %[3]q]
-  resources: { cpu: 1, memory: 512Mi }
+  resources: { requests: { cpu: 1, memory: 512Mi } }
   placement: { hostSelector: { kevaso.com/hostname: db } }
   grants: [pg]
   volumes:
-    - { name: data, size: 2Gi, mountPath: /var/lib/postgresql/data }
+    - { name: data, claim: pg-data, mountPath: /var/lib/postgresql/data }
   ports: [{ name: pg, port: 5432 }]
   services:
     - type: HostPort
@@ -272,7 +277,7 @@ spec:
 		t.Fatalf("from db, a host process reached silo pg by its own address %s: %s", pgSilo.Status.SiloIP, got)
 	}
 	report("1", "the bucket %s in %s (Linode Object Storage, a key limited to it, anonymous requests refused); Postgres (%s, %s) in silo pg on db "+
-		"with a local volume, its password a file secret, 5432 a HostPort service on db's private address for cp, w1, w2 and db, closed on its public address; "+
+		"with a local volume (its claim's), its password a file secret, 5432 a HostPort service on db's private address for cp, w1, w2 and db, closed on its public address; "+
 		"on db, a host process reaches it through the host port and not by its silo IP %s",
 		store.Label, store.Region, pgImage, strings.TrimSpace(pgVersion), pgSilo.Status.SiloIP)
 
@@ -432,7 +437,7 @@ spec:
   container:
     image: docker.io/library/alpine:3.20
     command: [sh, -c, "trap 'exit 0' TERM; while :; do sleep 3600 & wait; done"]
-  resources: { cpu: 1, memory: 256Mi }
+  resources: { requests: { cpu: 1, memory: 256Mi } }
   placement: { hostSelector: { jfs: apps } }
   availability: { onHostLoss: Recreate }
   volumes:
@@ -831,7 +836,7 @@ spec:
   container:
     image: docker.io/library/alpine:3.20
     command: [sh, -c, "trap 'exit 0' TERM; while :; do sleep 3600 & wait; done"]
-  resources: { cpu: 1, memory: 128Mi }
+  resources: { requests: { cpu: 1, memory: 128Mi } }
   placement: { hostSelector: { jfs: apps } }
   volumes:
     - { name: keep, claim: keep, mountPath: /keep }
