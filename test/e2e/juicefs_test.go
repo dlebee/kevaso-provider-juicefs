@@ -911,9 +911,12 @@ func (h *harness) get(v any, kind, name, namespace string) bool {
 	return err == nil && json.Unmarshal([]byte(out), v) == nil
 }
 
+// initCP makes the cluster: kvoadm init (the cluster folder, with the bed's SSH key; it touches no
+// machine), then kvoadm system install on cp, logging in with the folder's key.
 func (h *harness) initCP(cp linodetest.Machine, name string) {
 	h.t.Helper()
-	out := h.c.MustKvoadm(append([]string{"init", "root@" + cp.Public, "--kevasod", h.kevasod, "--name", name, "--cluster", "e2e",
+	h.c.MustKvoadm("init", "--ssh-key", h.b.Key, "--cluster", "e2e")
+	out := h.c.MustKvoadm(append([]string{"system", "install", "--host", "root@" + cp.Public, "--kevasod", h.kevasod, "--name", name,
 		"--api-server", "https://" + cp.Public + ":6443"}, h.b.SSHFlags()...)...)
 	if !strings.Contains(out, "KVR1-") {
 		h.t.Fatalf("no recovery key printed:\n%s", out)
