@@ -1007,22 +1007,6 @@ func grepLine(s, sub string) string {
 	return s
 }
 
-// soft is Eventually that records a failure and carries on (later steps still say something).
-func soft(t *testing.T, what string, d time.Duration, f func() (bool, string)) bool {
-	t.Helper()
-	deadline, last := time.Now().Add(d), ""
-	for time.Now().Before(deadline) {
-		ok, s := f()
-		if ok {
-			return true
-		}
-		last = s
-		time.Sleep(5 * time.Second)
-	}
-	t.Errorf("%s: not in %v; last: %s", what, d, last)
-	return false
-}
-
 // harness is the cluster this test drives with linodetest's kit: kvoadm and kvo built for here,
 // kevasod for the Linodes.
 type harness struct {
