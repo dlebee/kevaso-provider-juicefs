@@ -825,12 +825,22 @@ spec:
 		t.Errorf("the silo deleted, its claim's chunk objects: %d → %d, want them kept", dataChunks, n)
 	}
 	kvo("delete", "volumeclaim", "data", "-n", ns)
-	soft(t, "the claim's folder and objects gone", 8*time.Minute, func() (bool, string) {
+	var counts []int // the chunk objects left, each look: how fast JuiceFS deletes them
+	if !soft(t, "the claim's folder and objects gone", 8*time.Minute, func() (bool, string) {
 		_, err := cl.c.Kvo("", "get", "volumeclaim", "data", "-n", ns)
 		dir, _ := b.SSH(ctx, ctl, ctlNS+"ls -A "+root+"/volumes/ 2>&1")
 		n := objects("kevaso/chunks/")
+		if len(counts) == 0 || counts[len(counts)-1] != n {
+			counts = append(counts, n)
+		}
 		return err != nil && strings.TrimSpace(dir) == "" && n == 0, fmt.Sprintf("claim gone=%v volumes/=%q chunk objects=%d", err != nil, dir, n)
-	})
+	}) {
+		// Why objects are left: JuiceFS's own view (its sessions, files and slices pending
+		// deletion, and what gc would call leaked; gc without --delete changes nothing).
+		st, _ := b.SSHIn(ctx, cp, "", metaPW+"timeout 60 juicefs status --more "+meta+" 2>&1 | tail -40")
+		gc, _ := b.SSHIn(ctx, cp, "", metaPW+"timeout 300 juicefs gc "+meta+" 2>&1 | tail -15")
+		t.Logf("chunk objects left, look by look: %v\n── juicefs status --more ──\n%s\n── juicefs gc (no --delete) ──\n%s", counts, st, gc)
+	}
 	if q := cl.mustSSH(ctx, cp, metaPW+"juicefs quota list "+meta+" 2>&1"); strings.Contains(q, uid) {
 		t.Errorf("a quota is left for the deleted volume: %s", q)
 	}
