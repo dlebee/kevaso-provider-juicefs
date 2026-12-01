@@ -862,6 +862,18 @@ spec:
 		}
 		leftWhy = fmt.Sprintf("every object a file referenced (%d left, look by look %v: juicefs gc counts %s scanned, %s valid, the uploads of writes failed in step 7's outage, for gc --delete)", left, counts, m[1], m[2])
 	}
+	// The controller side runs juicefs gc --delete on the file system after the delete, in the
+	// background (about 30 s later), and logs its summary. Objects leaked in step 7 are younger
+	// than gc's one-hour window, so this run skips them; its second run comes 65 minutes later.
+	var gcLine string
+	linodetest.Eventually(t, "the controller side's gc after the delete", 4*time.Minute, func() (bool, string) {
+		gcLine = strings.TrimSpace(cl.mustSSH(ctx, ctl, "journalctl -u "+unit+" --no-pager | grep -F 'gc after a delete' | tail -1"))
+		return strings.Contains(gcLine, "scanned "), gcLine
+	})
+	if i := strings.Index(gcLine, "gc after a delete: "); i >= 0 {
+		gcLine = gcLine[i+len("gc after a delete: "):]
+	}
+	leftWhy += "; the controller side's gc after the delete: " + gcLine
 	if q := cl.mustSSH(ctx, cp, metaPW+"juicefs quota list "+meta+" 2>&1"); strings.Contains(q, uid) {
 		t.Errorf("a quota is left for the deleted volume: %s", q)
 	}
