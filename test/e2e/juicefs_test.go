@@ -207,13 +207,6 @@ metadata: { name: pg-data, namespace: %[1]s }
 spec: { class: local, size: 2Gi }   # the host's own disk: made on db, where the silo is placed
 ---
 apiVersion: kevaso/v1
-kind: Grant
-metadata: { name: pg, namespace: %[1]s }
-spec:
-  secrets:
-    - { name: pg, key: password, deliver: file, path: /run/secrets/pg/password }
----
-apiVersion: kevaso/v1
 kind: Silo
 metadata: { name: pg, namespace: %[1]s }
 spec:
@@ -223,7 +216,8 @@ spec:
     command: [sh, -c, %[3]q]
   resources: { requests: { cpu: 1, memory: 512Mi } }
   placement: { hostSelector: { kevaso.com/hostname: db } }
-  grants: [pg]
+  secrets:
+    - { name: pg, key: password, deliver: file, path: /run/secrets/pg/password }
   volumes:
     - { name: data, claim: pg-data, mountPath: /var/lib/postgresql/data }
   ports: [{ name: pg, port: 5432 }]
