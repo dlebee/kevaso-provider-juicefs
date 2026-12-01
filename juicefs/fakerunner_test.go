@@ -18,6 +18,9 @@ type fakeRunner struct {
 	calls     []string
 	envs      [][]string
 	fail      map[string]error // by call name: status, format, mount, umount
+	// gcStarted gets a value as each gc begins; gcGate, when set, holds each gc until it's read.
+	gcStarted chan struct{}
+	gcGate    chan struct{}
 }
 
 func newFakeRunner() *fakeRunner {
@@ -118,6 +121,28 @@ func (f *fakeRunner) count(prefix string) int {
 		}
 	}
 	return n
+}
+
+// gcOut is what the fake juicefs gc --delete prints (JuiceFS 1.4's lines).
+const gcOut = `2026/12/01 02:39:35.706072 juicefs[2588] <INFO>: Meta address: postgres://juicefs:****@192.168.136.84:5432/juicefs [NewClient@interface.go:645]
+2026/12/01 02:39:35.971405 juicefs[2588] <INFO>: scanned 19 objects, 0 valid, 0 pending delete (0 bytes), 0 compacted (0 bytes), 19 leaked (79691776 bytes), 0 delslices (0 bytes), 0 delfiles (0 bytes), 0 skipped (0 bytes) [gc@gc.go:386]
+2026/12/01 02:39:35.971491 juicefs[2588] <INFO>: flush session 0: [FlushSession@base.go:1027]`
+
+func (f *fakeRunner) GC(_ context.Context, fs FS) (string, error) {
+	f.mu.Lock()
+	err := f.record(fs.Env, "gc", fs.Metadata)
+	started, gate := f.gcStarted, f.gcGate
+	f.mu.Unlock()
+	if started != nil {
+		started <- struct{}{}
+	}
+	if gate != nil {
+		<-gate
+	}
+	if err != nil {
+		return "", err
+	}
+	return gcOut, nil
 }
 
 var _ Runner = (*fakeRunner)(nil)
