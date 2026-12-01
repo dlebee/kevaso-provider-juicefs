@@ -91,6 +91,7 @@ metadata:
 spec:
   provider: juicefs
   driver: juicefs
+  allowVolumeExpansion: true
   parameters:
     metadataURL: postgres://juicefs@10.63.0.1:5432/juicefs
     bucket: https://objects.example.com/kevaso-volumes
@@ -121,10 +122,25 @@ they answer.
 ## Sizes
 
 A volume's `size` is a JuiceFS **directory quota** on its folder (`juicefs quota set --capacity`,
-whole GiB, rounded up): writes past it fail. Growing the size in the silo's spec grows the quota at
-once, on every host, with the silo running. **A volume needs a size**: one without is refused (the
-silo's `status.volumes` says so, and what to give it), since without a quota nothing would stop one
-volume filling the file system's bucket for every other.
+whole GiB, rounded up): writes past it fail. On a class with `allowVolumeExpansion: true` (the
+example's), raising a claim's `spec.size` raises the quota (KSI ExpandVolume) at once, on every host,
+with the silo running and nothing to do on the node side; a size never goes down. Core's default is
+`false`: a class without it refuses a bigger size. **A volume needs a size**: one without is refused
+(the silo's `status.volumes` says so, and what to give it), since without a quota nothing would stop
+one volume filling the file system's bucket for every other.
+
+## Deleting a volume
+
+Deleting a volume (its claim, with `reclaimPolicy: Delete`) removes its folder; the file system is
+formatted with `--trash-days 0`, so every object a file of it referenced goes at once. What a folder
+can't hold are **leaked objects**: chunks uploaded by writes that never committed (the metadata
+database went down mid-write, a client was killed). No file has them, so the controller side runs
+`juicefs gc --delete` on the class's whole file system after a delete, in the background (the delete
+never waits for it): once about 30 s later, so deletes close together share one run, and once more
+65 minutes later. gc never touches an object modified in the last hour (JuiceFS's own safety window,
+left as it is), so another volume's write still in flight is never taken for a leak; the second run
+gets what leaked just before the delete. The controller side logs each run's summary (`scanned N
+objects, … L leaked (B bytes), … S skipped (B bytes)`), never the rest of gc's output.
 
 ## Install
 

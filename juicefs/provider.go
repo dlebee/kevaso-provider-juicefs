@@ -284,7 +284,12 @@ type Provider struct {
 	// CallTimeout bounds each juicefs command a call runs (status, format, mount, quota; default
 	// DefaultCallTimeout): past it the command is killed and the call fails, saying so (audit K-041).
 	CallTimeout time.Duration
-	Log         func(string, ...any)
+	// GCDelay is how long a delete's juicefs gc --delete waits, so deletes close together share
+	// one run (default DefaultGCDelay; negative: none). GCAgain is when one more run follows, past
+	// gc's one-hour window (default DefaultGCAgain; negative: none). GCTimeout bounds a run
+	// (default DefaultGCTimeout). See gc.go.
+	GCDelay, GCAgain, GCTimeout time.Duration
+	Log                         func(string, ...any)
 
 	mu sync.Mutex // the maps below only: never held across a command
 	// fsMu: one root mount at a time per file system (status, format, mount in order), so a slow
@@ -293,6 +298,8 @@ type Provider struct {
 	roots    map[string]string        // file system's key → its mounted root
 	deleting map[string]chan struct{} // key/handle → closed when its folder is gone
 	delErr   map[string]error
+	gc       map[string]*gcState // file system's key → its gc after deletes
+	gcRuns   sync.WaitGroup      // the gc goroutines (tests wait on it)
 }
 
 // New returns the controller side.
@@ -583,6 +590,9 @@ func (p *Provider) DeleteVolume(ctx context.Context, ref ksi.VolumeRef) error {
 				p.delErr[key] = err
 			}
 			p.mu.Unlock()
+			if err == nil {
+				p.scheduleGC(fs) // in the background: leaked objects are the whole file system's (gc.go)
+			}
 			close(done)
 			p.logf("file system %s (%s): deleted %s", fs.Name, fs.Key(), ref.Handle)
 		}()

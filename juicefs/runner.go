@@ -55,6 +55,10 @@ type Runner interface {
 	SetQuota(ctx context.Context, fs FS, dir string, capacityGiB int64) error
 	// Quota is the folder's capacity in GiB (juicefs quota get), 0 when it has none.
 	Quota(ctx context.Context, fs FS, dir string) (capacityGiB int64, err error)
+	// GC runs juicefs gc --delete on the whole file system: it deletes leaked objects (chunks no
+	// file has) and pending deletions, never an object modified in the last hour. It returns
+	// gc's output (GCSummary reads it).
+	GC(ctx context.Context, fs FS) (out string, err error)
 }
 
 // Exec runs the juicefs binary.
@@ -168,6 +172,12 @@ func MountArgs(fs FS, dir string, o MountOptions) []string {
 func (e Exec) SetQuota(ctx context.Context, fs FS, dir string, capacityGiB int64) error {
 	out, code, err := e.run(ctx, fs.Env, QuotaArgs(fs, dir, capacityGiB)...)
 	return failed("quota set "+dir, out, code, err)
+}
+
+// GC implements Runner.
+func (e Exec) GC(ctx context.Context, fs FS) (string, error) {
+	out, code, err := e.run(ctx, fs.Env, "gc", "--delete", fs.Metadata)
+	return string(out), failed("gc", out, code, err)
 }
 
 // Quota implements Runner.

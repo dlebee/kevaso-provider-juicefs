@@ -42,6 +42,7 @@ metadata:
 spec:
   provider: juicefs
   driver: juicefs
+  allowVolumeExpansion: true   # a claim may grow (ExpandVolume raises its folder's quota)
   parameters:
     metadataURL: postgres://juicefs@10.63.0.1:5432/juicefs   # no password here: the secret's meta-password
     bucket: https://objects.example.com/kevaso-volumes
