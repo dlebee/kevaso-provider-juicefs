@@ -91,6 +91,7 @@ metadata:
 spec:
   provider: juicefs
   driver: juicefs
+  allowVolumeExpansion: true
   parameters:
     metadataURL: postgres://juicefs@10.63.0.1:5432/juicefs
     bucket: https://objects.example.com/kevaso-volumes
@@ -121,10 +122,12 @@ they answer.
 ## Sizes
 
 A volume's `size` is a JuiceFS **directory quota** on its folder (`juicefs quota set --capacity`,
-whole GiB, rounded up): writes past it fail. Growing the size in the silo's spec grows the quota at
-once, on every host, with the silo running. **A volume needs a size**: one without is refused (the
-silo's `status.volumes` says so, and what to give it), since without a quota nothing would stop one
-volume filling the file system's bucket for every other.
+whole GiB, rounded up): writes past it fail. On a class with `allowVolumeExpansion: true` (the
+example's), raising a claim's `spec.size` raises the quota (KSI ExpandVolume) at once, on every host,
+with the silo running and nothing to do on the node side; a size never goes down. Core's default is
+`false`: a class without it refuses a bigger size. **A volume needs a size**: one without is refused
+(the silo's `status.volumes` says so, and what to give it), since without a quota nothing would stop
+one volume filling the file system's bucket for every other.
 
 ## Install
 
