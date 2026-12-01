@@ -53,6 +53,12 @@ type Runner interface {
 	// to capacityGiB (juicefs quota set --capacity): writes past it fail with "quota exceeded".
 	// Setting it again changes it at once, on every client (it grows online).
 	SetQuota(ctx context.Context, fs FS, dir string, capacityGiB int64) error
+	// Quota is the folder's capacity in GiB (juicefs quota get), 0 when it has none.
+	Quota(ctx context.Context, fs FS, dir string) (capacityGiB int64, err error)
+	// GC runs juicefs gc --delete on the whole file system: it deletes leaked objects (chunks no
+	// file has) and pending deletions, never an object modified in the last hour. It returns
+	// gc's output (GCSummary reads it).
+	GC(ctx context.Context, fs FS) (out string, err error)
 }
 
 // Exec runs the juicefs binary.
@@ -166,6 +172,48 @@ func MountArgs(fs FS, dir string, o MountOptions) []string {
 func (e Exec) SetQuota(ctx context.Context, fs FS, dir string, capacityGiB int64) error {
 	out, code, err := e.run(ctx, fs.Env, QuotaArgs(fs, dir, capacityGiB)...)
 	return failed("quota set "+dir, out, code, err)
+}
+
+// GC implements Runner.
+func (e Exec) GC(ctx context.Context, fs FS) (string, error) {
+	out, code, err := e.run(ctx, fs.Env, "gc", "--delete", fs.Metadata)
+	return string(out), failed("gc", out, code, err)
+}
+
+// Quota implements Runner.
+func (e Exec) Quota(ctx context.Context, fs FS, dir string) (int64, error) {
+	out, code, err := e.run(ctx, fs.Env, "quota", "get", fs.Metadata, "--path", dir)
+	if err := failed("quota get "+dir, out, code, err); err != nil {
+		return 0, err
+	}
+	return QuotaFrom(string(out), dir)
+}
+
+// QuotaFrom reads juicefs quota get's table: the row of dir (its Path/ID cell), its Size cell
+// (2.0 GiB, 512 MiB, 1.5 TiB), in whole GiB rounded up; 0 when the row has no size. No row for dir:
+// an error (the table changed shape, or the quota isn't there).
+func QuotaFrom(out, dir string) (int64, error) {
+	units := map[string]float64{"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40, "PiB": 1 << 50}
+	for _, l := range strings.Split(out, "\n") {
+		cells := strings.Split(strings.TrimSpace(l), "|")
+		if len(cells) < 4 || strings.TrimSpace(cells[1]) != dir {
+			continue
+		}
+		size := strings.Fields(cells[2])
+		if len(size) == 0 {
+			return 0, nil
+		}
+		if len(size) != 2 {
+			return 0, fmt.Errorf("juicefs quota get %s: size %q", dir, strings.TrimSpace(cells[2]))
+		}
+		n, err := strconv.ParseFloat(size[0], 64)
+		u, ok := units[size[1]]
+		if err != nil || !ok || n < 0 {
+			return 0, fmt.Errorf("juicefs quota get %s: size %q", dir, strings.TrimSpace(cells[2]))
+		}
+		return QuotaGiB(int64(n * u)), nil
+	}
+	return 0, fmt.Errorf("juicefs quota get %s: no row for it in %q", dir, lastLines([]byte(out), 3))
 }
 
 // QuotaArgs are juicefs quota set's arguments (JuiceFS 1.1 and later; capacity in GiB).

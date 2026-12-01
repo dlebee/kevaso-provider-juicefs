@@ -1,27 +1,32 @@
 //go:build e2e
 
-// Package e2e runs the juicefs storage class on real Linodes: one Linode runs the backends (a
-// Postgres metadata database and a SeaweedFS bucket, reachable from the cluster's machines only),
-// one is the control plane and two are docker workers. Both sides of the plugin are installed with
-// kvoadm and the package's manifest, and a container silo with a juicefs volume is formatted,
-// mounted, sized, moved, and after its host is powered off moved by hand, cut off from its metadata
-// database, and deleted.
+// Package e2e runs the juicefs storage class on real Linodes, set up the way a user would: one
+// Linode is the control plane and three are docker workers. JuiceFS's metadata database is
+// Postgres, the official image, running as a Kevaso silo on the worker db with a local volume and a
+// HostPort service on db's private address, open to the cluster's machines only. Its bucket
+// is Linode Object Storage: a bucket made for the run, with a key that reaches that bucket only.
+// The provider is installed with kvo as a Provider (this repo's provider.yaml, its build served
+// from the control plane), the file system as a StorageClass with its secret in kevaso-system, and
+// a container silo with a juicefs volume on w1 or w2 is formatted, mounted, sized, moved, and after
+// its host is powered off moved by hand, cut off from its metadata database, and deleted.
 //
 // It costs money and needs a token, so it only runs when asked:
 //
 //	KEVASO_LINODE_TOKEN_FILE=~/linode-token.txt go test -tags e2e -count=1 -v -timeout 100m -run TestJuiceFS ./test/e2e/
 //
-// Everything it makes is labelled and tagged kvt-jfs-RUN and deleted at the end, also when it
-// fails; KEVASO_E2E_KEEP=1 keeps a failed run's machines. The machines and sweeps are the Linode
-// provider's linodetest bed; TestSweep deletes what a dead run left:
+// Everything it makes (the Linodes, the bucket and its key) is labelled kvt-jfs-RUN and deleted at
+// the end, also when it fails (the bucket emptied first); KEVASO_E2E_KEEP=1 keeps a failed run's.
+// The machines and sweeps are the Linode provider's linodetest bed; TestSweep deletes what a dead
+// run left:
 //
 //	KEVASO_E2E_SWEEP=kvt-jfs- KEVASO_LINODE_TOKEN_FILE=~/linode-token.txt go test -tags e2e -run TestSweep ./test/e2e/
 //
+// The bucket's region is KEVASO_E2E_OBJ_REGION, us-ord by default: the Linodes' region,
+// ca-central, has no Object Storage.
+//
 // Why Postgres for the metadata (not Redis): it's the engine research E029 ran the outage test
-// against, it's durable on disk with no tuning (Redis needs appendonly and noeviction set to be a
-// safe JuiceFS engine), and stopping it is the same systemctl stop. Why SeaweedFS for the bucket:
-// MinIO's community binaries are gone and Garage publishes no checksums (E029); SeaweedFS's GitHub
-// releases carry digests.
+// against, and it's durable on disk with no tuning (Redis needs appendonly and noeviction set to
+// be a safe JuiceFS engine).
 package e2e
 
 import (
@@ -31,6 +36,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -40,15 +46,19 @@ import (
 	"testing"
 	"time"
 
+	"kevaso.com/provider-juicefs/juicefs"
 	"kevaso.com/provider-linode/linodetest"
 )
 
 const (
 	prefix         = "kvt-jfs-"
 	juicefsVersion = "1.4.2"
-	seaweedVersion = "4.53"
-	unit           = "kevaso-plugin-juicefs"
-	nodeUnit       = "kevaso-plugin-juicefs-node"
+	pgImage        = "docker.io/library/postgres:16"      // the official image
+	pgNS           = "jfs-meta"                           // the metadata database's namespace
+	pgDown         = "/tmp/kvt-down"                      // in the database's silo: while it exists, Postgres stays stopped
+	unit           = "kevaso-provider-juicefs-controller" // the Provider's sides, one unit each
+	nodeUnit       = "kevaso-provider-juicefs-node"
+	credDir        = "/root/kvt-jfs" // the run's credentials on the machines the test runs juicefs on (root only)
 	ns             = "e2e"
 )
 
@@ -62,6 +72,7 @@ type silo struct {
 	Status struct {
 		Phase      string      `json:"phase"`
 		Host       string      `json:"host"`
+		SiloIP     string      `json:"siloIP"`
 		Movable    string      `json:"movable"`
 		MovingFrom string      `json:"movingFrom"`
 		Conditions []condition `json:"conditions"`
@@ -103,7 +114,9 @@ func TestJuiceFS(t *testing.T) {
 		t.Skip("KEVASO_LINODE_TOKEN_FILE not set: this test creates real Linodes")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 95*time.Minute)
-	defer cancel()
+	// Cancelled after every other cleanup (the first registered runs last): the failure
+	// diagnostics run kvo with it.
+	t.Cleanup(cancel)
 	b := linodetest.NewBed(t, tokenFile, prefix)
 	// One run at a time: a dead run's machines are swept first (TestSweep).
 	if left, _, _, _, err := b.Owned(ctx, func(label string, _ []string) bool { return strings.HasPrefix(label, prefix) }); err != nil {
@@ -120,8 +133,7 @@ func TestJuiceFS(t *testing.T) {
 
 	cl := newHarness(ctx, t, b)
 	plugin := cl.kit.Build("kevaso-provider-juicefs", "kevaso.com/provider-juicefs/cmd/kevaso-provider-juicefs", "linux", "")
-	manifest, _ := filepath.Abs("../../kevaso-plugin.json")
-	kvo := func(args ...string) string { t.Helper(); return cl.c.MustKvo("", args...) }
+	manifest, _ := filepath.Abs("../../provider.yaml")
 	get := func(name string) silo {
 		var s silo
 		cl.get(&s, "silo", name, ns)
@@ -129,68 +141,162 @@ func TestJuiceFS(t *testing.T) {
 	}
 	report := func(step, f string, a ...any) { t.Logf("STEP %s PASS: %s", step, fmt.Sprintf(f, a...)) }
 
-	// 1. Four Linodes: the backends, a control plane, two docker workers.
+	// 1. Four Linodes: a control plane and three docker workers: w1 and w2 for the silo with the
+	// juicefs volume, db for its metadata database.
 	ms := b.CreateAll(ctx, "db", "cp", "w1", "w2")
 	db, cp, w1, w2 := ms["db"], ms["cp"], ms["w1"], ms["w2"]
 	workers := map[string]linodetest.Machine{"w1": w1, "w2": w2}
+	// The Provider's controller side runs on any worker (provider.yaml: placement on workers), db too.
+	anyWorker := map[string]linodetest.Machine{"w1": w1, "w2": w2, "db": db}
 	t.Cleanup(func() {
-		cl.diagnose(map[string]linodetest.Machine{"cp": cp, "w1": w1, "w2": w2}, unit, nodeUnit)
+		cl.diagnose(map[string]linodetest.Machine{"cp": cp, "w1": w1, "w2": w2, "db": db}, unit, nodeUnit)
 		if t.Failed() {
-			out, _ := b.SSH(context.Background(), db, "systemctl --no-pager status postgresql@16-main kvt-weed | head -20; journalctl -u kvt-weed -n 20 --no-pager")
-			t.Logf("── db ──\n%s", out)
+			out, _ := cl.c.Kvo("", "describe", "silo", "pg", "-n", pgNS)
+			t.Logf("── kvo describe silo pg -n %s ──\n%s", pgNS, out)
+			out, _ = b.SSH(context.Background(), db, "nft list ruleset 2>&1 | grep -n -i -e 5432 -e dnat | head -20")
+			t.Logf("── db's rules for 5432 ──\n%s", out)
+			out, _ = b.SSH(context.Background(), db, "docker logs --tail 30 $(docker ps -aq --filter label=kevaso.com/name=pg | head -1) 2>&1")
+			t.Logf("── pg's container on db ──\n%s", out)
 		}
 	})
 
-	// Per-run credentials, generated here, kept in files only (never printed).
+	// The bucket: Linode Object Storage, made for this run, and a key that reaches it only.
+	store := b.CreateObjectStore(ctx, t, objRegion())
+	bucket := store.Endpoint
+	if resp, err := http.Get(bucket + "/"); err != nil {
+		t.Fatalf("the bucket: %v", err)
+	} else if _ = resp.Body.Close(); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("an anonymous request to the bucket: HTTP %d, want 403", resp.StatusCode)
+	}
+	// Per-run credentials (the key's pair, and the database's password generated here), kept in
+	// files only (never printed).
 	creds := t.TempDir()
-	cred := map[string]string{"s3-access-key": secret(10), "s3-secret-key": secret(20), "meta-password": secret(18)}
+	cred := map[string]string{"access-key": store.AccessKey, "secret-key": store.SecretKey, "meta-password": secret(18)}
 	for n, v := range cred {
 		if err := os.WriteFile(filepath.Join(creds, n), []byte(v+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	allowed := []string{db.Private, cp.Private, w1.Private, w2.Private}
-	out, err := b.SSHIn(ctx, db, cred["s3-access-key"]+"\n"+cred["s3-secret-key"]+"\n"+cred["meta-password"]+"\n",
-		backendsScript(db.Private, allowed))
-	if err != nil {
-		t.Fatalf("backends: %v\n%s", err, out)
-	}
-	t.Log(lastLines(out, 8))
-	meta := "postgres://juicefs@" + db.Private + ":5432/juicefs"
-	bucket := "http://" + db.Private + ":8333/jfs"
-	// Not reachable from the internet (this machine), only from the cluster's private addresses;
-	// and the bucket refuses anonymous requests even from there.
-	// Postgres is 5432. `weed server -s3 -s3.port=8333` (no other port flags) listens on the
-	// volume server's 8080, the filer's 8888 and the master's 9333, each with its gRPC port
-	// 10000 higher (18080, 18888, 19333), on S3's 8333 and its gRPC 18333, and on 8181 and 9101.
-	for _, port := range []string{"5432", "8080", "8181", "8333", "8888", "9101", "9333", "18080", "18333", "18888", "19333"} {
-		if c, err := net.DialTimeout("tcp", db.Public+":"+port, 5*time.Second); err == nil {
-			_ = c.Close()
-			t.Fatalf("the backends' port %s answers on the public address", port)
-		}
-		if c, err := net.DialTimeout("tcp", db.Private+":"+port, 3*time.Second); err == nil {
-			_ = c.Close() // only when this machine is on Linode's private network
-			t.Fatalf("the backends' port %s answers this machine on the private address", port)
-		}
-	}
-	linodetest.Eventually(t, "an anonymous request to the bucket from w1 refused", time.Minute, func() (bool, string) {
-		out, err := b.SSH(ctx, w1, "curl -s -o /dev/null -w '%{http_code}' "+bucket+"/")
-		return strings.TrimSpace(out) == "403", fmt.Sprintf("HTTP %q %v", out, err)
-	})
-	report("1", "backends on %s: Postgres 16 (metadata) and SeaweedFS %s (S3), listening on the private address only, "+
-		"firewalled to the cluster's 4 private addresses, closed from the internet, bucket refuses anonymous requests", db.Label, seaweedVersion)
 
-	// The cluster, and juicefs on every machine that mounts.
+	// The cluster. w1 and w2 carry the label the juicefs silos are placed by; db carries the
+	// database.
 	cl.initCP(cp, "cp")
 	cl.addWorker(w1, "w1", "docker")
 	cl.addWorker(w2, "w2", "docker")
-	for _, m := range []linodetest.Machine{cp, w1, w2} {
+	cl.addWorker(db, "db", "docker")
+	kvo := func(args ...string) string { t.Helper(); return cl.c.MustKvo("", args...) }
+	kvo("label", "host", "w1", "jfs=apps")
+	kvo("label", "host", "w2", "jfs=apps")
+
+	// Postgres, as a user runs it on Kevaso: the official image in a silo on db, its data on a
+	// local volume, its password a secret delivered as a file, port 5432 open on db's private
+	// address to the cluster's other machines only (a HostPort service). Its command starts the
+	// image's entrypoint unless pgDown exists: the test's switch for stopping the database (step 7).
+	cl.c.MustKvo("apiVersion: kevaso/v1\nkind: Namespace\nmetadata: { name: "+pgNS+" }\n", "apply", "-f", "-")
+	kvo("create", "secret", "pg", "-n", pgNS, "--from-file", "password="+filepath.Join(creds, "meta-password"))
+	run := "export POSTGRES_USER=juicefs POSTGRES_DB=juicefs POSTGRES_PASSWORD_FILE=/run/secrets/pg/password PGDATA=/var/lib/postgresql/data/pgdata; " +
+		"trap 'kill -INT ${p:-0} 2>/dev/null; wait ${p:-0}; exit 0' TERM INT; " +
+		"while :; do if [ -e " + pgDown + " ]; then sleep 1; continue; fi; docker-entrypoint.sh postgres & p=$!; wait $p; done"
+	// Every machine that uses the database: cp (the test's juicefs commands), w1 and w2 (the node
+	// sides), and db itself (the controller side runs on any worker, and a host reaches its own
+	// silo's host port only as a listed source).
+	sources := []string{cp.Private + "/32", w1.Private + "/32", w2.Private + "/32", db.Private + "/32"}
+	cl.c.MustKvo(fmt.Sprintf(`apiVersion: kevaso/v1
+kind: VolumeClaim
+metadata: { name: pg-data, namespace: %[1]s }
+spec: { class: local, size: 2Gi }   # the host's own disk: made on db, where the silo is placed
+---
+apiVersion: kevaso/v1
+kind: Grant
+metadata: { name: pg, namespace: %[1]s }
+spec:
+  secrets:
+    - { name: pg, key: password, deliver: file, path: /run/secrets/pg/password }
+---
+apiVersion: kevaso/v1
+kind: Silo
+metadata: { name: pg, namespace: %[1]s }
+spec:
+  runtime: docker
+  container:
+    image: %[2]s
+    command: [sh, -c, %[3]q]
+  resources: { requests: { cpu: 1, memory: 512Mi } }
+  placement: { hostSelector: { kevaso.com/hostname: db } }
+  grants: [pg]
+  volumes:
+    - { name: data, claim: pg-data, mountPath: /var/lib/postgresql/data }
+  ports: [{ name: pg, port: 5432 }]
+  services:
+    - type: HostPort
+      hostPort: { worker: internal }
+      ports: [{ port: pg, sources: [%[4]s] }]
+`, pgNS, pgImage, run, strings.Join(sources, ", ")), "apply", "-f", "-")
+	pg := func(script string) (string, error) {
+		return cl.c.Kvo("", "exec", "silo", "pg", "-n", pgNS, "--", "sh", "-c", script)
+	}
+	ready := "i=0; until pg_isready -q -h 127.0.0.1 -U juicefs; do i=$((i+1)); [ $i -lt 300 ] || exit 1; sleep 0.2; done"
+	linodetest.Eventually(t, "Postgres answering in silo pg on db", 10*time.Minute, func() (bool, string) {
+		var p silo
+		cl.get(&p, "silo", "pg", pgNS)
+		if p.Status.Phase != "Running" {
+			return false, fmt.Sprintf("%+v", p.Status)
+		}
+		out, err := pg(ready)
+		return err == nil, fmt.Sprintf("on %s: %v %s", p.Status.Host, err, lastLines(out, 2))
+	})
+	if out, err := pg("psql -q -U juicefs -d juicefs -c 'CREATE DATABASE juicefs_fresh'"); err != nil {
+		t.Fatalf("CREATE DATABASE juicefs_fresh: %v %s", err, out)
+	}
+	pgVersion, _ := pg("postgres --version")
+	meta := "postgres://juicefs@" + db.Private + ":5432/juicefs"
+	// Open from the cluster's machines, on db's private address; closed on its public one.
+	linodetest.Eventually(t, "port 5432 on db's private address from w1", 2*time.Minute, func() (bool, string) {
+		out, err := b.SSH(ctx, w1, "timeout 5 bash -c '</dev/tcp/"+db.Private+"/5432' && echo open")
+		return err == nil && strings.Contains(out, "open"), fmt.Sprintf("%v %s", err, out)
+	})
+	if c, err := net.DialTimeout("tcp", db.Public+":5432", 5*time.Second); err == nil {
+		_ = c.Close()
+		t.Fatalf("Postgres answers on db's public address")
+	}
+	// On db itself, a process that isn't Kevaso's agent (this root shell) reaches Postgres
+	// through its host port (db is a listed source), never by the silo's own address.
+	var pgSilo silo
+	cl.get(&pgSilo, "silo", "pg", pgNS)
+	dial := func(addr string) string {
+		out, _ := b.SSH(ctx, db, "timeout 5 bash -c '</dev/tcp/"+addr+"/5432' 2>/dev/null && echo open || echo shut")
+		return strings.TrimSpace(out)
+	}
+	if got := dial(db.Private); got != "open" {
+		t.Fatalf("from db, its own host port %s:5432: %s", db.Private, got)
+	}
+	if pgSilo.Status.SiloIP == "" {
+		t.Fatalf("silo pg has no silo IP: %+v", pgSilo.Status)
+	}
+	if got := dial(pgSilo.Status.SiloIP); got != "shut" {
+		t.Fatalf("from db, a host process reached silo pg by its own address %s: %s", pgSilo.Status.SiloIP, got)
+	}
+	report("1", "the bucket %s in %s (Linode Object Storage, a key limited to it, anonymous requests refused); Postgres (%s, %s) in silo pg on db "+
+		"with a local volume (its claim's), its password a file secret, 5432 a HostPort service on db's private address for cp, w1, w2 and db, closed on its public address; "+
+		"on db, a host process reaches it through the host port and not by its silo IP %s",
+		store.Label, store.Region, pgImage, strings.TrimSpace(pgVersion), pgSilo.Status.SiloIP)
+
+	// juicefs on every machine that mounts: the node sides' w1 and w2, the controller side's any
+	// worker, and cp for the test's own juicefs commands.
+	for _, m := range []linodetest.Machine{cp, w1, w2, db} {
 		out := cl.mustSSH(ctx, m, installJuiceFS())
 		t.Logf("%s: %s", m.Label, lastLines(out, 1))
+		// The test's own copy of the credentials, for its juicefs commands and the leak check (the
+		// provider gets them from the StorageClass's secret, at each call: nothing on the host).
+		if out, err := b.SSHIn(ctx, m, cred["access-key"]+"\n"+cred["secret-key"]+"\n"+cred["meta-password"]+"\n",
+			"install -d -m 700 "+credDir+" && umask 077 && read -r a && read -r s && read -r p && "+
+				"printf %s \"$a\" > "+credDir+"/access-key && printf %s \"$s\" > "+credDir+"/secret-key && printf %s \"$p\" > "+credDir+"/meta-password"); err != nil {
+			t.Fatalf("%s: the test's credentials: %v\n%s", m.Label, err, out)
+		}
 	}
 
 	// 3a (assumed behaviour 2): what juicefs status says on a database that was never formatted.
-	metaPW := "META_PASSWORD=$(cat /etc/kevaso/plugins/juicefs/meta-password) "
+	metaPW := "META_PASSWORD=$(cat " + credDir + "/meta-password) "
 	fresh, _ := b.SSHIn(ctx, cp, cred["meta-password"]+"\n", "read -r META_PASSWORD; export META_PASSWORD; "+
 		"timeout 60 juicefs status postgres://juicefs@"+db.Private+":5432/juicefs_fresh 2>&1; echo \"exit $?\"")
 	t.Logf("juicefs status on a never-formatted database:\n%s", lastLines(fresh, 4))
@@ -198,47 +304,55 @@ func TestJuiceFS(t *testing.T) {
 		t.Errorf("ASSUMPTION WRONG: juicefs status on a fresh database: %q (Exec.Status wants a non-zero exit with \"not formatted\")", lastLines(fresh, 3))
 	}
 
-	// 2. The plugin: the controller side on the control plane, the node side on both workers,
-	// with the manifest's privileges and nothing more.
-	cfgFile := filepath.Join(t.TempDir(), "juicefs.json")
-	cfg := fmt.Sprintf(`{"classes": [{"name": "juicefs", "metadata": %q, "bucket": %q,
-  "credentials": {"accessKey": {"name": "juicefs", "key": "s3-access-key"}, "secretKey": {"name": "juicefs", "key": "s3-secret-key"},
-    "metaPassword": {"name": "juicefs", "key": "meta-password"}}}]}`, meta, bucket)
-	_ = os.WriteFile(cfgFile, []byte(cfg), 0o644)
-	// One cluster secret, its keys the three credentials (the plugin reads juicefs_KEY).
-	keys := []string{"s3-access-key", "s3-secret-key", "meta-password"}
-	installArgs := []string{"--name", "juicefs", "--binary", plugin, "--manifest", manifest, "--config", cfgFile, "--cluster-secret", "juicefs"}
-	if out, err := cl.c.Kvoadm(append(append([]string{"plugin", "install", "root@" + w1.Public, "--side", "node"}, installArgs...), b.SSHFlags()...)...); err == nil || !strings.Contains(out, "--yes") {
-		t.Fatalf("install without --yes: want a refusal naming --yes, got %v:\n%s", err, out)
-	}
-	if out, _ := b.SSH(ctx, w1, "test -e /etc/systemd/system/"+nodeUnit+".service && echo there"); strings.Contains(out, "there") {
-		t.Fatal("refused install left a unit behind")
-	}
-	create := []string{"create", "clustersecret", "juicefs"}
-	for _, k := range keys {
+	// 2. The provider, as a cluster admin installs it: the Provider (its node side on both workers,
+	// its controller side on one of them, each with its needs and nothing more), then the
+	// StorageClass, its secret in kevaso-system with the driver's keys.
+	b.InstallProvider(cl.c.Kvo, linodetest.Provider{
+		Manifest: manifest,
+		Binary:   plugin,
+		Config:   map[string]string{"juicefsBinary": "/usr/local/bin/juicefs"},
+		Serve:    cp,
+		Workers:  []string{"w1", "w2"},
+	})
+	// The Provider has no secret of its own, so nothing has made kevaso-system yet.
+	cl.c.MustKvo("apiVersion: kevaso/v1\nkind: Namespace\nmetadata: { name: kevaso-system }\n", "apply", "-f", "-")
+	create := []string{"create", "secret", "juicefs", "-n", "kevaso-system"}
+	for _, k := range []string{"access-key", "secret-key", "meta-password"} {
 		create = append(create, "--from-file", k+"="+filepath.Join(creds, k))
 	}
 	kvo(create...)
-	cl.c.MustKvo(grantClusterSecrets("juicefs", "juicefs"), "apply", "-f", "-")
-	cl.pluginInstall(cp, append(installArgs, "--yes")...)
-	for _, w := range []linodetest.Machine{w1, w2} {
-		cl.pluginInstall(w, append(installArgs, "--side", "node", "--yes")...)
+	cl.c.MustKvo(fmt.Sprintf(`apiVersion: kevaso/v1
+kind: StorageClass
+metadata: { name: juicefs }
+spec:
+  provider: juicefs
+  driver: juicefs
+  parameters: { metadataURL: %q, bucket: %q }
+  secretRef: { name: juicefs }
+  reclaimPolicy: Delete   # a claim deleted deletes its volume's folder and objects
+  allowVolumeExpansion: true   # a claim's size may go up (ExpandVolume: its quota raised)
+`, meta, bucket), "apply", "-f", "-")
+	// The controller side runs on one worker: the active one.
+	activeController := func() linodetest.Machine {
+		t.Helper()
+		hs, err := linodetest.ProviderHosts(cl.c.Kvo, "juicefs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, h := range hs {
+			if m, ok := anyWorker[h.Host]; ok && h.Side == "controller" && h.Active {
+				return m
+			}
+		}
+		t.Fatalf("no active controller side on a worker: %+v", hs)
+		return linodetest.Machine{}
 	}
-	linodetest.Eventually(t, "juicefs controller active", 2*time.Minute, func() (bool, string) {
-		out, err := b.SSH(ctx, cp, "systemctl is-active "+unit)
-		return strings.TrimSpace(out) == "active", fmt.Sprintf("%q %v", strings.TrimSpace(out), err)
-	})
-	for _, w := range []linodetest.Machine{w1, w2} {
-		linodetest.Eventually(t, "juicefs node side active on "+w.Label, 2*time.Minute, func() (bool, string) {
-			out, err := b.SSH(ctx, w, "systemctl is-active "+nodeUnit)
-			return strings.TrimSpace(out) == "active", fmt.Sprintf("%q %v", strings.TrimSpace(out), err)
-		})
-	}
+	ctl := activeController()
 	show := func(u string) string {
 		return "systemctl show " + u + " -p DynamicUser,User,CapabilityBoundingSet,AmbientCapabilities,DevicePolicy,DeviceAllow,KillMode,ProtectSystem,ReadWritePaths,NoNewPrivileges,ActiveState"
 	}
 	nodeProps := cl.mustSSH(ctx, w1, show(nodeUnit))
-	ctlProps := cl.mustSSH(ctx, cp, show(unit))
+	ctlProps := cl.mustSSH(ctx, ctl, show(unit))
 	for _, want := range []string{"DynamicUser=no", "CapabilityBoundingSet=cap_sys_admin\n", "DevicePolicy=closed", "/dev/fuse rw", "KillMode=process", "ProtectSystem=no", "NoNewPrivileges=yes", "ActiveState=active"} {
 		if !strings.Contains(nodeProps+"\n", want) {
 			t.Errorf("node side's unit: no %q in\n%s", want, nodeProps)
@@ -255,7 +369,7 @@ func TestJuiceFS(t *testing.T) {
 	if l := strings.Fields(cl.mustSSH(ctx, w1, nsOf(nodeUnit))); len(l) != 2 || l[0] != l[1] {
 		t.Errorf("node side's mount namespace isn't the host's: %v", l)
 	}
-	if l := strings.Fields(cl.mustSSH(ctx, cp, nsOf(unit))); len(l) != 2 || l[0] == l[1] {
+	if l := strings.Fields(cl.mustSSH(ctx, ctl, nsOf(unit))); len(l) != 2 || l[0] == l[1] {
 		t.Errorf("controller side shares the host's mount namespace: %v", l)
 	}
 	// The node side's effective capabilities: CAP_SYS_ADMIN (bit 21) only.
@@ -265,32 +379,49 @@ func TestJuiceFS(t *testing.T) {
 	if t.Failed() {
 		t.FailNow()
 	}
-	linodetest.Eventually(t, "both workers report the juicefs mount class", 3*time.Minute, func() (bool, string) {
+	linodetest.Eventually(t, "both workers report the juicefs mount driver", 3*time.Minute, func() (bool, string) {
 		var seen []string
 		ok := true
 		for _, w := range []string{"w1", "w2"} {
 			var h struct {
 				Status struct {
-					MountClasses []string `json:"mountClasses"`
+					MountDrivers []string `json:"mountDrivers"`
 				} `json:"status"`
 			}
 			cl.get(&h, "host", w, "")
-			ok = ok && strings.Contains(strings.Join(h.Status.MountClasses, ","), "juicefs")
-			seen = append(seen, fmt.Sprintf("%s=%v", w, h.Status.MountClasses))
+			ok = ok && slices.Contains(h.Status.MountDrivers, "juicefs/juicefs")
+			seen = append(seen, fmt.Sprintf("%s=%v", w, h.Status.MountDrivers))
 		}
 		return ok, strings.Join(seen, " ")
 	})
-	report("2", "kvoadm refused the manifest's privileges without --yes; with it: controller side root, CAP_SYS_ADMIN only, /dev/fuse only, "+
+	report("2", "Provider juicefs registered: controller side on %s, root, CAP_SYS_ADMIN only, /dev/fuse only, "+
 		"own mount namespace, ProtectSystem=strict + its state folder; node side root, CapEff CAP_SYS_ADMIN only, /dev/fuse only, the host's mount "+
-		"namespace, KillMode=process; w1 and w2 report status.mountClasses [juicefs]")
+		"namespace, KillMode=process; w1 and w2 report status.mountDrivers [juicefs/juicefs]", ctl.Label)
 
 	// 3. A docker silo with a juicefs volume.
 	objects := func(p string) int {
-		out, err := b.SSH(ctx, db, "curl -sf -K /etc/kvt-jfs/curl.conf '"+"http://"+db.Private+":8333/jfs?list-type=2&max-keys=1000&prefix="+p+"'")
+		names, err := b.Objects(ctx, store.Region, store.Label, p)
 		if err != nil {
-			t.Fatalf("listing the bucket: %v %s", err, out)
+			t.Fatalf("listing the bucket: %v", err)
 		}
-		return strings.Count(out, "<Key>")
+		return len(names)
+	}
+	// The silo's volume is its claim's (a provider's class takes no inline volume): the claim
+	// first, then the silo naming it.
+	claimUID := func(name string) string {
+		t.Helper()
+		var c struct {
+			Metadata struct {
+				UID string `json:"uid"`
+			} `json:"metadata"`
+		}
+		if !cl.get(&c, "volumeclaim", name, ns) || c.Metadata.UID == "" {
+			t.Fatalf("claim %s: no UID", name)
+		}
+		return c.Metadata.UID
+	}
+	claim := func(name, size string) string {
+		return "apiVersion: kevaso/v1\nkind: VolumeClaim\nmetadata: { name: " + name + ", namespace: e2e }\nspec: { class: juicefs, size: " + size + " }\n"
 	}
 	apply := func(size string) {
 		t.Helper()
@@ -298,6 +429,7 @@ func TestJuiceFS(t *testing.T) {
 kind: Namespace
 metadata: { name: e2e }
 ---
+`+claim("data", size)+`---
 apiVersion: kevaso/v1
 kind: Silo
 metadata: { name: data, namespace: e2e }
@@ -306,10 +438,11 @@ spec:
   container:
     image: docker.io/library/alpine:3.20
     command: [sh, -c, "trap 'exit 0' TERM; while :; do sleep 3600 & wait; done"]
-  resources: { cpu: 1, memory: 256Mi }
+  resources: { requests: { cpu: 1, memory: 256Mi } }
+  placement: { hostSelector: { jfs: apps } }
   availability: { onHostLoss: Recreate }
   volumes:
-    - { name: data, class: juicefs, size: `+size+`, mountPath: /data }
+    - { name: data, claim: data, mountPath: /data }
 `, "apply", "-f", "-")
 	}
 	apply("1Gi")
@@ -318,18 +451,21 @@ spec:
 		s = get("data")
 		return s.mounted(), fmt.Sprintf("%+v", s.Status)
 	})
-	uid := s.Metadata.UID
+	// The volume's folder in the file system is its claim's (the Volume's ID is CLAIMUID/data); the
+	// node side mounts it where kevasod asks, below the silo's own folder.
+	uid := claimUID("data")
 	host := workers[s.Status.Host]
-	vol := "/var/lib/kevaso/volumes/" + uid + "/data"
+	vol := "/var/lib/kevaso/volumes/" + s.Metadata.UID + "/data"
 	if s.Status.Volumes[0].Handle != "volumes/"+uid+"/data" || s.Status.Volumes[0].SizeNotEnforced {
 		t.Fatalf("volume status: %+v", s.Status.Volumes[0])
 	}
-	if n := strings.Count(cl.mustSSH(ctx, cp, "journalctl -u "+unit+" --no-pager"), "formatted JuiceFS file system"); n != 1 {
+	if n := strings.Count(cl.mustSSH(ctx, ctl, "journalctl -u "+unit+" --no-pager"), "formatted (it was new)"); n != 1 {
 		t.Errorf("the controller formatted %d times, want once", n)
 	}
 	ctlNS := "nsenter -t $(systemctl show -p MainPID --value " + unit + ") -m "
-	root := "/var/lib/kevaso-provider-juicefs/mnt/juicefs"
-	cl.mustSSH(ctx, cp, ctlNS+"test -d "+root+"/volumes/"+uid+"/data")
+	// The file system's root, as the controller side mounts it: StateDir/mnt/KEY.
+	root := "/var/lib/kevaso-provider-juicefs/mnt/" + juicefs.Params{FS: juicefs.FS{Metadata: meta, Name: "kevaso"}}.Key()
+	cl.mustSSH(ctx, ctl, ctlNS+"test -d "+root+"/volumes/"+uid+"/data")
 	mnt := cl.mustSSH(ctx, host, "findmnt -n -o FSTYPE,SOURCE,OPTIONS "+vol)
 	if !strings.HasPrefix(mnt, "fuse.juicefs") {
 		t.Fatalf("%s on %s: %q, want a juicefs mount", vol, s.Status.Host, mnt)
@@ -338,7 +474,7 @@ spec:
 		t.Errorf("the node side's mount has no allow_other (virtiofsd and non-root silos need it): %q", mnt)
 	}
 	kvo("exec", "silo", "data", "-n", ns, "--", "sh", "-c", "echo hello from the silo > /data/probe")
-	if out := cl.mustSSH(ctx, cp, ctlNS+"cat "+root+"/volumes/"+uid+"/data/probe"); !strings.Contains(out, "hello from the silo") {
+	if out := cl.mustSSH(ctx, ctl, ctlNS+"cat "+root+"/volumes/"+uid+"/data/probe"); !strings.Contains(out, "hello from the silo") {
 		t.Fatalf("the probe in the controller's view of the file system: %q", out)
 	}
 	if out := kvo("exec", "silo", "data", "-n", ns, "--", "ls", "-A", "/data"); strings.TrimSpace(out) != "probe" {
@@ -355,7 +491,7 @@ spec:
 		return n > before, fmt.Sprintf("%d objects (before: %d)", n, before)
 	})
 	// No credential inside the container: environment, process list, mount table, files.
-	pattern := "<(cat /etc/kevaso/plugins/juicefs/s3-access-key /etc/kevaso/plugins/juicefs/s3-secret-key /etc/kevaso/plugins/juicefs/meta-password)"
+	pattern := "<(cat " + credDir + "/access-key " + credDir + "/secret-key " + credDir + "/meta-password)"
 	cid := "$(docker ps -q --filter label=kevaso.com/name=data --filter label=kevaso.com/namespace=e2e)"
 	leak := cl.mustSSH(ctx, host, "bash -c '"+
 		"c="+cid+"; test -n \"$c\" || { echo no container; exit 1; }; "+
@@ -374,7 +510,7 @@ spec:
 		"no credential in the container's inspect/env/argv/mounts/files, the volume or any host argv",
 		"kevaso", lastLines(fresh, 1), uid, s.Status.Host, strings.TrimSpace(mnt), before, objects("kevaso/chunks/"))
 
-	// 2 (cont.). The node side's mounts survive a restart of the plugin.
+	// 2 (cont.). The node side's mounts survive a restart of its unit.
 	count := "grep -c fuse.juicefs /proc/self/mountinfo"
 	n0 := strings.TrimSpace(cl.mustSSH(ctx, host, count))
 	cl.mustSSH(ctx, host, "systemctl restart "+nodeUnit+" && sleep 3 && systemctl is-active "+nodeUnit)
@@ -400,7 +536,8 @@ spec:
 		t.Errorf("writing 1300 MiB into a 1 GiB volume: %v %q (want it refused)", err, lastLines(fill, 3))
 	}
 	kvo("exec", "silo", "data", "-n", ns, "--", "rm", "-f", "/data/fill")
-	apply("2Gi")
+	// The claim grown, its class allowing it: the quota with it, with the silo running.
+	cl.c.MustKvo(claim("data", "2Gi"), "apply", "-f", "-")
 	linodetest.Eventually(t, "the quota grown to 2 GiB", 3*time.Minute, func() (bool, string) {
 		q := quota()
 		return regexp.MustCompile(`2(\.0)? ?GiB`).MatchString(q), q
@@ -411,10 +548,14 @@ spec:
 		t.Errorf("1300 MiB into the grown 2 GiB volume: %v %q", err, lastLines(fill2, 3))
 	}
 	if now := strings.TrimSpace(cl.mustSSH(ctx, host, "docker inspect -f '{{.Id}} {{.State.StartedAt}}' "+cid)); now != ctr {
-		t.Errorf("growing the size restarted the silo: %q → %q", ctr, now)
+		t.Errorf("growing the claim restarted the silo: %q → %q", ctr, now)
+	}
+	// Never down: a smaller size is refused.
+	if out, err := cl.c.Kvo(claim("data", "1Gi"), "apply", "-f", "-"); err == nil {
+		t.Errorf("claim data shrunk to 1Gi: accepted (%s)", firstLine(out))
 	}
 	s = get("data")
-	report("4", "1Gi: %s; dd of 1300 MiB refused (%s); size → 2Gi grew the quota with the same container running, and the same dd fit (status sizeBytes %d)",
+	report("4", "1Gi: %s; dd of 1300 MiB refused (%s); the claim grown to 2Gi (allowVolumeExpansion) grew the quota with the same container running, the same dd fit, and 1Gi again was refused (status sizeBytes %d)",
 		firstLine(grepLine(q1, "GiB")), lastLines(fill, 1), s.Status.Volumes[0].SizeBytes)
 
 	// 5a. A container's own files are not kept, so a plain move is refused. --recreate (the silo
@@ -422,8 +563,8 @@ spec:
 	// old host unmounts it before the new one mounts.
 	from := s.Status.Host
 	to := map[string]string{"w1": "w2", "w2": "w1"}[from]
-	if s.Status.Movable != "Anywhere" {
-		t.Errorf("status.movable: %q, want Anywhere", s.Status.Movable)
+	if want := "yes: workers labelled jfs=apps"; s.Status.Movable != want { // its placement: w1 and w2
+		t.Errorf("status.movable: %q, want %s", s.Status.Movable, want)
 	}
 	t.Log(kvo("move", "silo", "data", "-n", ns, "--to", to, "--recreate"))
 	linodetest.Eventually(t, "data running on "+to, 8*time.Minute, func() (bool, string) {
@@ -507,9 +648,13 @@ spec:
 	if out, _ := b.SSH(ctx, workers[lost], "findmnt -n "+vol+"; docker ps -q --filter label=kevaso.com/name=data"); strings.TrimSpace(out) != "" {
 		t.Errorf("%s came back and runs or mounts data again: %q", lost, out)
 	}
+	// Both sides registered again; the controller side may have moved while lost was off.
+	wasCtl := ctl.Label
+	b.WaitProvider(cl.c.Kvo, "juicefs", []string{"w1", "w2"}, true, 5*time.Minute)
+	ctl = activeController()
 	report("5", "%s powered off: it was lost and data stayed there (HostUnreachable Waiting, no move of its own); "+
-		"kvo move --confirm-fenced --recreate brought it up on %s with its files; %s came back with neither the mount nor the container",
-		lost, other, lost)
+		"kvo move --confirm-fenced --recreate brought it up on %s with its files; %s came back with neither the mount nor the container; "+
+		"the controller side was on %s, is on %s", lost, other, lost, wasCtl, ctl.Label)
 
 	// 6. Two silos sharing one volume.
 	t.Log("STEP 6 SKIP: the API has no accessMode (api/v1 Volume has name, class, size, mountPath): a volume belongs to one silo")
@@ -554,8 +699,22 @@ spec:
 		return strings.Join(said, "; ")
 	}
 	// outage stops Postgres for d, watching the silo's status; it says what the silo's writes did.
+	// stopPG and startPG stop and start Postgres in its silo, and say when (db's clock), once it is
+	// stopped or answers again.
+	pgDo := func(what, script string) string {
+		t.Helper()
+		out, err := pg(script)
+		if err != nil {
+			t.Fatalf("%s Postgres: %v %s", what, err, lastLines(out, 3))
+		}
+		return out
+	}
+	stopPG := func() string {
+		return pgDo("stopping", "touch "+pgDown+" && gosu postgres pg_ctl -D /var/lib/postgresql/data/pgdata -m fast -w stop >/dev/null && date +%s")
+	}
+	startPG := func() string { return pgDo("starting", "rm -f "+pgDown+"; "+ready+"; date +%s") }
 	outage := func(d time.Duration) (stopAt, startAt int64, seen []condition, phases []string) {
-		stopAt = unixOf(cl.mustSSH(ctx, db, "systemctl stop postgresql && date +%s"))
+		stopAt = unixOf(stopPG())
 		for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(4 * time.Second) {
 			x := get("data")
 			if x.Metadata.UID == "" {
@@ -568,7 +727,7 @@ spec:
 				phases = append(phases, x.Status.Phase)
 			}
 		}
-		startAt = unixOf(cl.mustSSH(ctx, db, "systemctl start postgresql && date +%s"))
+		startAt = unixOf(startPG())
 		linodetest.Eventually(t, "the silo's writes going again", 3*time.Minute, func() (bool, string) { return okSince(startAt), "" })
 		linodetest.Eventually(t, "VolumesResponding back to True", 2*time.Minute, func() (bool, string) {
 			c := get("data").cond("VolumesResponding")
@@ -609,9 +768,9 @@ spec:
 	report("7", "Postgres down %ds: a write waited %ds with no error and finished %ds after it was back; phase %v throughout; status: VolumesResponding=False %s %q; True again after",
 		startAt-stopAt, longest.end-longest.start, longest.end-startAt, phases, first.Reason, first.Message)
 	// 7b. Longer than the client's retries: calls fail, and the status says so.
-	cl.mustSSH(ctx, db, "systemctl stop postgresql")
+	stopPG()
 	status, _ := b.SSHIn(ctx, cp, "", metaPW+"timeout 30 juicefs status "+meta+" 2>&1 | tail -2; echo \"exit ${PIPESTATUS[0]}\"")
-	cl.mustSSH(ctx, db, "systemctl start postgresql")
+	startPG()
 	if !strings.Contains(status, "connection refused") || strings.Contains(status, "exit 0") {
 		t.Errorf("juicefs status with the database down: %q (want an error saying so)", status)
 	}
@@ -650,21 +809,79 @@ spec:
 	report("7", "Postgres down %ds: first failed write %s; phase %v; status went %s; juicefs status with the database down: %q; all: %s",
 		startAt-stopAt, ff, phases, strings.Join(reasons, " → "), lastLines(status, 2), conds(get("data")))
 
-	// 8. Deleting the silo deletes its folder and objects.
+	// 8. Deleting the silo keeps its claim's data; deleting the claim (reclaimPolicy Delete)
+	// deletes its folder and objects.
+	dataChunks := objects("kevaso/chunks/")
 	kvo("delete", "silo", "data", "-n", ns)
-	soft(t, "the volume's folder and objects gone", 8*time.Minute, func() (bool, string) {
+	linodetest.Eventually(t, "silo data gone", 5*time.Minute, func() (bool, string) {
 		_, err := cl.c.Kvo("", "get", "silo", "data", "-n", ns)
-		dir, _ := b.SSH(ctx, cp, ctlNS+"ls -A "+root+"/volumes/ 2>&1")
-		n := objects("kevaso/chunks/")
-		return err != nil && strings.TrimSpace(dir) == "" && n == 0, fmt.Sprintf("silo gone=%v volumes/=%q chunk objects=%d", err != nil, dir, n)
+		return err != nil, "still there"
 	})
+	time.Sleep(20 * time.Second)
+	if dir, _ := b.SSH(ctx, ctl, ctlNS+"ls -A "+root+"/volumes/"+uid+"/data 2>&1"); !strings.Contains(dir, "probe") {
+		t.Errorf("the silo deleted, its claim's folder: %q, want it kept (probe in it)", dir)
+	}
+	if n := objects("kevaso/chunks/"); n < dataChunks {
+		t.Errorf("the silo deleted, its claim's chunk objects: %d → %d, want them kept", dataChunks, n)
+	}
+	kvo("delete", "volumeclaim", "data", "-n", ns)
+	// The claim's data goes: its folder, and every object a file still references. Objects of
+	// writes that failed while the metadata database was down (step 7) were uploaded but never
+	// committed: no file has them, so no volume's delete can find them; JuiceFS leaves them to
+	// juicefs gc --delete (which skips them while they're recent). So objects may be left only if
+	// gc counts none of them valid.
+	var counts []int // the chunk objects left, each look: how fast JuiceFS deletes them
+	left, done := 0, false
+	deadline := time.Now().Add(5 * time.Minute)
+	last := ""
+	for time.Now().Before(deadline) {
+		_, err := cl.c.Kvo("", "get", "volumeclaim", "data", "-n", ns)
+		dir, _ := b.SSH(ctx, ctl, ctlNS+"ls -A "+root+"/volumes/ 2>&1")
+		left = objects("kevaso/chunks/")
+		if len(counts) == 0 || counts[len(counts)-1] != left {
+			counts = append(counts, left)
+		}
+		last = fmt.Sprintf("claim gone=%v volumes/=%q chunk objects=%d", err != nil, dir, left)
+		if done = err != nil && strings.TrimSpace(dir) == ""; done && left == 0 {
+			break
+		}
+		time.Sleep(5 * time.Second)
+	}
+	if !done {
+		t.Fatalf("the claim and its folder gone: not in 5m; last: %s", last)
+	}
+	leftWhy := "every chunk object in the bucket"
+	if left > 0 {
+		// JuiceFS's own view: its sessions and pending deletions, and what gc calls valid (gc
+		// without --delete changes nothing).
+		st, _ := b.SSHIn(ctx, cp, "", metaPW+"timeout 60 juicefs status --more "+meta+" 2>&1 | grep -A3 '\"Stat\"'")
+		gc, _ := b.SSHIn(ctx, cp, "", metaPW+"timeout 300 juicefs gc "+meta+" 2>&1 | grep 'scanned'")
+		m := regexp.MustCompile(`scanned (\d+) objects, (\d+) valid, (\d+) pending delete`).FindStringSubmatch(gc)
+		if m == nil || m[2] != "0" || m[3] != "0" {
+			t.Errorf("the claim deleted, %d chunk objects left (look by look %v) and gc doesn't call them all unreferenced (0 valid, 0 pending delete):\n%s\n%s", left, counts, gc, st)
+		}
+		leftWhy = fmt.Sprintf("every object a file referenced (%d left, look by look %v: juicefs gc counts %s scanned, %s valid, the uploads of writes failed in step 7's outage, for gc --delete)", left, counts, m[1], m[2])
+	}
+	// The controller side runs juicefs gc --delete on the file system after the delete, in the
+	// background (about 30 s later), and logs its summary. Objects leaked in step 7 are younger
+	// than gc's one-hour window, so this run skips them; its second run comes 65 minutes later.
+	var gcLine string
+	linodetest.Eventually(t, "the controller side's gc after the delete", 4*time.Minute, func() (bool, string) {
+		gcLine = strings.TrimSpace(cl.mustSSH(ctx, ctl, "journalctl -u "+unit+" --no-pager | grep -F 'gc after a delete' | tail -1"))
+		return strings.Contains(gcLine, "scanned "), gcLine
+	})
+	if i := strings.Index(gcLine, "gc after a delete: "); i >= 0 {
+		gcLine = gcLine[i+len("gc after a delete: "):]
+	}
+	leftWhy += "; the controller side's gc after the delete: " + gcLine
 	if q := cl.mustSSH(ctx, cp, metaPW+"juicefs quota list "+meta+" 2>&1"); strings.Contains(q, uid) {
 		t.Errorf("a quota is left for the deleted volume: %s", q)
 	}
-	report("8", "deleting the silo removed volumes/%s (nothing left under volumes/), its quota, and every chunk object in the bucket", uid)
+	report("8", "deleting the silo kept its claim's folder and %d chunk objects; deleting the claim (reclaimPolicy Delete) removed volumes/%s (nothing left under volumes/), its quota, and %s", dataChunks, uid, leftWhy)
 
-	// 8b. Removing the plugin while a volume is still in use.
-	cl.c.MustKvo(`apiVersion: kevaso/v1
+	// 8b. Removing the provider, or its class, while a volume is still in use.
+	cl.c.MustKvo(claim("keep", "1Gi")+`---
+apiVersion: kevaso/v1
 kind: Silo
 metadata: { name: keep, namespace: e2e }
 spec:
@@ -672,9 +889,10 @@ spec:
   container:
     image: docker.io/library/alpine:3.20
     command: [sh, -c, "trap 'exit 0' TERM; while :; do sleep 3600 & wait; done"]
-  resources: { cpu: 1, memory: 128Mi }
+  resources: { requests: { cpu: 1, memory: 128Mi } }
+  placement: { hostSelector: { jfs: apps } }
   volumes:
-    - { name: keep, class: juicefs, size: 1Gi, mountPath: /keep }
+    - { name: keep, claim: keep, mountPath: /keep }
 `, "apply", "-f", "-")
 	var k silo
 	linodetest.Eventually(t, "silo keep running", 8*time.Minute, func() (bool, string) {
@@ -683,13 +901,20 @@ spec:
 	})
 	kvo("exec", "silo", "keep", "-n", ns, "--", "sh", "-c", "head -c 1048576 /dev/urandom > /keep/f && sync")
 	kept := objects("kevaso/chunks/")
-	rm, rmErr := cl.c.Kvoadm(append([]string{"plugin", "remove", "root@" + cp.Public, "--name", "juicefs"}, b.SSHFlags()...)...)
-	t.Logf("kvoadm plugin remove (controller side, a volume in use): err=%v\n%s", rmErr, rm)
-	time.Sleep(30 * time.Second)
+	// Neither the Provider (a StorageClass names it) nor the class (keep's volume is on it) can be
+	// deleted: both refused (409, InUse), and nothing on the hosts changes.
+	rm, rmErr := cl.c.Kvo("", "delete", "provider", "juicefs")
+	t.Logf("kvo delete provider juicefs (a StorageClass names it): err=%v\n%s", rmErr, rm)
+	if rmErr == nil || !strings.Contains(rm, "in use") || !strings.Contains(rm, "StorageClass juicefs") {
+		t.Errorf("kvo delete provider juicefs with a StorageClass naming it: want refused as in use, got %v %q", rmErr, rm)
+	}
+	rmClass, rmClassErr := cl.c.Kvo("", "delete", "storageclass", "juicefs")
+	t.Logf("kvo delete storageclass juicefs (keep's volume is on it): err=%v\n%s", rmClassErr, rmClass)
+	if rmClassErr == nil || !strings.Contains(rmClass, "in use") || !strings.Contains(rmClass, ns+"/keep") {
+		t.Errorf("kvo delete storageclass juicefs with keep's volume on it: want refused as in use, got %v %q", rmClassErr, rmClass)
+	}
 	k = get("keep")
 	kh := workers[k.Status.Host]
-	rmNode, rmNodeErr := cl.c.Kvoadm(append([]string{"plugin", "remove", "root@" + kh.Public, "--name", "juicefs", "--side", "node"}, b.SSHFlags()...)...)
-	t.Logf("kvoadm plugin remove (node side under keep): err=%v\n%s", rmNodeErr, rmNode)
 	time.Sleep(20 * time.Second)
 	orphan, _ := b.SSH(ctx, kh, "findmnt -n -o FSTYPE /var/lib/kevaso/volumes/"+k.Metadata.UID+"/keep; pgrep -af 'juicefs mount' | wc -l")
 	k = get("keep")
@@ -699,11 +924,13 @@ spec:
 	}
 	readable, _ := cl.c.Kvo("", "exec", "silo", "keep", "-n", ns, "--", "ls", "-l", "/keep/f")
 	if n := objects("kevaso/chunks/"); n < kept {
-		t.Errorf("removing the plugin deleted objects: %d → %d", kept, n)
+		t.Errorf("a refused delete deleted objects: %d → %d", kept, n)
 	}
-	refused := rmErr != nil || rmNodeErr != nil
-	report("8", "kvoadm plugin remove with a volume in use: refused=%v; the bucket keeps its %d objects; on %s afterwards: mount/daemons %q; "+
-		"keep's phase %s, file readable: %v; conditions: %s", refused, kept, k.Status.Host, strings.Join(strings.Fields(orphan), " "),
+	if !strings.Contains(readable, "/keep/f") {
+		t.Errorf("keep's file after the refused deletes: %q", readable)
+	}
+	report("8", "kvo delete provider and kvo delete storageclass with a volume in use: both refused; the bucket keeps its %d objects; on %s afterwards: mount/daemons %q; "+
+		"keep's phase %s, file readable: %v; conditions: %s", kept, k.Status.Host, strings.Join(strings.Fields(orphan), " "),
 		k.Status.Phase, strings.Contains(readable, "/keep/f"), strings.Join(ks, "; "))
 }
 
@@ -717,72 +944,13 @@ func TestSweep(t *testing.T) {
 	linodetest.SweepFamily(t, sweep, tokenFile)
 }
 
-// backendsScript sets up Postgres and SeaweedFS on the backends machine, listening on priv only,
-// firewalled to the allowed addresses; it reads the bucket's key pair and the metadata password
-// from stdin (one per line).
-func backendsScript(priv string, allowed []string) string {
-	hba := ""
-	for _, ip := range allowed {
-		hba += "echo 'host juicefs,juicefs_fresh juicefs " + ip + "/32 scram-sha-256' >> $C/pg_hba.conf; "
+// objRegion is where the run's bucket is: KEVASO_E2E_OBJ_REGION, or us-ord (the Linodes' region,
+// ca-central, has no Object Storage).
+func objRegion() string {
+	if r := os.Getenv("KEVASO_E2E_OBJ_REGION"); r != "" {
+		return r
 	}
-	return `set -euo pipefail
-read -r AK; read -r SK; read -r MP; export AK SK
-S=/etc/kvt-jfs; install -d -m 700 $S; umask 077
-# The firewall first: from the internet only SSH; from the cluster's private addresses, the rest.
-nft -f - <<EOF
-table inet kvtjfs {
-  chain input {
-    type filter hook input priority 0; policy drop;
-    iif lo accept
-    ct state established,related accept
-    ip saddr { ` + strings.Join(allowed, ", ") + ` } accept
-    tcp dport 22 accept
-    icmp type echo-request accept
-  }
-}
-EOF
-export DEBIAN_FRONTEND=noninteractive
-apt-get install -y -q postgresql >/dev/null 2>&1 || { apt-get update -q >/dev/null && apt-get install -y -q postgresql >/dev/null; }
-PGV=$(ls /etc/postgresql); C=/etc/postgresql/$PGV/main
-echo "listen_addresses = 'localhost,` + priv + `'" >> $C/postgresql.conf
-` + hba + `
-systemctl restart postgresql
-runuser -u postgres -- psql -q -c "CREATE ROLE juicefs LOGIN"
-printf "ALTER ROLE juicefs PASSWORD '%s';\n" "$MP" | runuser -u postgres -- psql -q
-runuser -u postgres -- createdb -O juicefs juicefs
-runuser -u postgres -- createdb -O juicefs juicefs_fresh
-# SeaweedFS, checked against the digest GitHub publishes for the asset.
-cd /tmp
-python3 - > weed.sha <<'PY'
-import json, urllib.request
-r = json.load(urllib.request.urlopen("https://api.github.com/repos/seaweedfs/seaweedfs/releases/tags/` + seaweedVersion + `"))
-a = [a for a in r["assets"] if a["name"] == "linux_amd64.tar.gz"][0]
-print(a["digest"].split(":", 1)[1] + "  weed.tgz")
-PY
-curl -fsSL -o weed.tgz https://github.com/seaweedfs/seaweedfs/releases/download/` + seaweedVersion + `/linux_amd64.tar.gz
-sha256sum -c weed.sha
-tar -xzf weed.tgz weed && install -m 0755 weed /usr/local/bin/weed
-python3 - > $S/s3.json <<'PY'
-import json, os
-print(json.dumps({"identities": [{"name": "jfs", "credentials": [{"accessKey": os.environ["AK"], "secretKey": os.environ["SK"]}],
-  "actions": ["Admin", "Read", "Write", "List", "Tagging"]}]}))
-PY
-printf 'user = "%s:%s"\naws-sigv4 = "aws:amz:us-east-1:s3"\n' "$AK" "$SK" > $S/curl.conf
-mkdir -p /var/lib/weed
-cat > /etc/systemd/system/kvt-weed.service <<EOF
-[Unit]
-Description=SeaweedFS for the kvt-jfs test
-[Service]
-ExecStart=/usr/local/bin/weed server -dir=/var/lib/weed -ip=` + priv + ` -ip.bind=` + priv + ` -master.volumeSizeLimitMB=256 -volume.max=60 -s3 -s3.port=8333 -s3.config=$S/s3.json
-Restart=always
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl daemon-reload; systemctl enable --now kvt-weed >/dev/null 2>&1
-for i in $(seq 90); do curl -s -o /dev/null http://` + priv + `:8333/ && break; sleep 2; done
-curl -sf -o /dev/null -K $S/curl.conf -X PUT http://` + priv + `:8333/jfs
-echo "postgres $PGV, weed $(weed version 2>&1 | head -1): ready"
-`
+	return "us-ord"
 }
 
 // installJuiceFS installs the juicefs binary, checked against the digest GitHub publishes.
@@ -839,22 +1007,6 @@ func grepLine(s, sub string) string {
 	return s
 }
 
-// soft is Eventually that records a failure and carries on (later steps still say something).
-func soft(t *testing.T, what string, d time.Duration, f func() (bool, string)) bool {
-	t.Helper()
-	deadline, last := time.Now().Add(d), ""
-	for time.Now().Before(deadline) {
-		ok, s := f()
-		if ok {
-			return true
-		}
-		last = s
-		time.Sleep(5 * time.Second)
-	}
-	t.Errorf("%s: not in %v; last: %s", what, d, last)
-	return false
-}
-
 // harness is the cluster this test drives with linodetest's kit: kvoadm and kvo built for here,
 // kevasod for the Linodes.
 type harness struct {
@@ -864,27 +1016,6 @@ type harness struct {
 	kit     *linodetest.Kit
 	c       *linodetest.Cluster
 	kevasod string
-}
-
-// grantClusterSecrets is what a host needs before it will fetch names for a plugin: a cluster
-// role pinned to those names, bound to both service accounts in kevaso-system. Install creates
-// plugin-NAME for the controller side and plugin-NAME-node for the node side. A host fetches a
-// value for a side only when that side's account may read the name.
-func grantClusterSecrets(plugin string, names ...string) string {
-	return fmt.Sprintf(`apiVersion: kevaso/v1
-kind: ClusterRole
-metadata: { name: %[1]s-secrets }
-rules:
-  - { verbs: [get], resources: [clustersecrets/value], resourceNames: [%[2]s] }
----
-apiVersion: kevaso/v1
-kind: ClusterRoleBinding
-metadata: { name: %[1]s-secrets }
-roleRef: { kind: ClusterRole, name: %[1]s-secrets }
-subjects:
-  - { kind: ServiceAccount, name: plugin-%[1]s, namespace: kevaso-system }
-  - { kind: ServiceAccount, name: plugin-%[1]s-node, namespace: kevaso-system }
-`, plugin, strings.Join(names, ", "))
 }
 
 func newHarness(ctx context.Context, t *testing.T, b *linodetest.Bed) *harness {
@@ -911,27 +1042,27 @@ func (h *harness) get(v any, kind, name, namespace string) bool {
 	return err == nil && json.Unmarshal([]byte(out), v) == nil
 }
 
+// initCP makes the cluster: kvoadm init (the cluster folder, with the bed's SSH key; it touches no
+// machine), then kvoadm system install on cp, logging in with the folder's key.
 func (h *harness) initCP(cp linodetest.Machine, name string) {
 	h.t.Helper()
-	out := h.c.MustKvoadm(append([]string{"init", "root@" + cp.Public, "--kevasod", h.kevasod, "--name", name, "--cluster", "e2e",
+	h.c.MustKvoadm("init", "--ssh-key", h.b.Key, "--cluster", "e2e")
+	out := h.c.MustKvoadm(append([]string{"system", "install", "--host", "root@" + cp.Public, "--kevasod", h.kevasod, "--name", name,
 		"--api-server", "https://" + cp.Public + ":6443"}, h.b.SSHFlags()...)...)
 	if !strings.Contains(out, "KVR1-") {
 		h.t.Fatalf("no recovery key printed:\n%s", out)
 	}
 }
 
+// addWorker installs a worker as one is installed on Linode: its private address is its internal
+// IP (a HostPort service on worker: internal opens there), its public one its external IP.
 func (h *harness) addWorker(m linodetest.Machine, name, runtime string) {
 	h.t.Helper()
-	h.t.Log(h.c.MustKvoadm(append([]string{"host", "add", "root@" + m.Public, "--kevasod", h.kevasod, "--name", name,
-		"--install", "worker", "--runtime", runtime, "--region", h.b.Region}, h.b.SSHFlags()...)...))
+	h.t.Log(h.c.MustKvoadm(append([]string{"worker", "install", "--host", name + "=root@" + m.Public, "--kevasod", h.kevasod,
+		"--runtime", runtime, "--region", h.b.Region, "--internal-ip", m.Private, "--external-ip", m.Public}, h.b.SSHFlags()...)...))
 }
 
-func (h *harness) pluginInstall(m linodetest.Machine, args ...string) {
-	h.t.Helper()
-	h.t.Log(h.c.MustKvoadm(append(append([]string{"plugin", "install", "root@" + m.Public}, args...), h.b.SSHFlags()...)...))
-}
-
-// diagnose logs, if the test failed, the machines' plugin and kevasod journals and the cluster's
+// diagnose logs, if the test failed, the machines' provider and kevasod journals and the cluster's
 // hosts and silos.
 func (h *harness) diagnose(ms map[string]linodetest.Machine, units ...string) {
 	if !h.t.Failed() {
@@ -940,7 +1071,7 @@ func (h *harness) diagnose(ms map[string]linodetest.Machine, units ...string) {
 	dctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	for name, m := range ms {
-		cmd := "ls -la /run/kevaso-plugins/ /run/kevaso-plugins/* 2>&1; "
+		cmd := "ls -la /run/kevaso/providers/ /run/kevaso/providers/* 2>&1; "
 		for _, u := range units {
 			cmd += "echo '── " + u + "'; journalctl -u " + u + " -n 40 --no-pager 2>&1; "
 		}
@@ -948,7 +1079,7 @@ func (h *harness) diagnose(ms map[string]linodetest.Machine, units ...string) {
 		out, _ := h.b.SSH(dctx, m, cmd)
 		h.t.Logf("── %s ──\n%s", name, out)
 	}
-	for _, args := range [][]string{{"get", "hosts", "-o", "yaml"}, {"get", "silos", "-A", "-o", "yaml"}} {
+	for _, args := range [][]string{{"get", "hosts", "-o", "yaml"}, {"get", "provider", "juicefs", "-o", "yaml"}, {"get", "storageclass", "juicefs", "-o", "yaml"}, {"get", "silos", "-A", "-o", "yaml"}} {
 		out, _ := h.c.Kvo("", args...)
 		h.t.Logf("── kvo %s ──\n%s", strings.Join(args, " "), out)
 	}

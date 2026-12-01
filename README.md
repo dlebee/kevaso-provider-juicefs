@@ -1,197 +1,190 @@
 # kevaso-provider-juicefs
 
-The [Kevaso](https://github.com/dlebee/kevaso) provider for [JuiceFS](https://juicefs.com) (the
-Apache 2.0 community edition): storage classes whose volumes **follow the silo to any host**. A
-volume's data lives in an S3-compatible bucket and its metadata in a small database, so any host
-running the node side can mount it, in any region, with no shared network. A container silo whose
-volumes are all on such a class is movable **Anywhere**.
+The [Kevaso](https://github.com/dlebee/kevaso) Provider for [JuiceFS](https://juicefs.com) (the
+Apache 2.0 community edition): one KSI storage driver, `juicefs`, whose volumes **follow the silo
+to any host**. A volume's data lives in an S3-compatible bucket and its metadata in a small
+database, so any host running the node side can mount it, in any region, with no shared network.
+A container silo whose volumes are all on such a StorageClass is movable **Anywhere**.
 
-One program, two sides:
+One program, two sides, which kevasod runs from the Provider ([`provider.yaml`](provider.yaml)):
 
 | Side | Runs on | Does | Holds |
 |---|---|---|---|
-| controller (`serve`) | the control plane | formats each class's file system once, creates and deletes volumes (folders in it) | the class's credentials |
-| node (`node`) | workers | mounts a volume where kevasod asks, unmounts it when the silo leaves | the class's credentials |
+| controller | a worker (`placement: {on: workers}`) | formats each StorageClass's file system once, creates and deletes volumes (folders in it) | the StorageClass's secret, per call |
+| node | workers | mounts a volume where kevasod asks, unmounts it when the silo leaves | the StorageClass's secret, per call |
 
-Each class is reported to kevasod as topology `global`, reach `mount`
-([the plugin protocol](https://github.com/dlebee/kevaso/blob/main/docs/adr/0003-provider-plugins.md)):
-nothing is attached to a host. kevasod's scheduler only places a silo with a volume on the class on
-hosts whose node side is running (`status.mountClasses` on the Host); the host's kevasod asks the
-node side to mount the volume at `/var/lib/kevaso/volumes/SILO-UID/VOLUME` and gives that folder to
-the container. **No credential reaches the silo**, only the mounted folder.
+The driver is reported to kevasod as topology `global`, reach `mount`: nothing is attached to a
+host. kevasod's scheduler only places a silo with a volume on the driver on hosts whose node side
+is running; the host's kevasod asks the node side to mount the volume at
+`/var/lib/kevaso/volumes/SILO-UID/VOLUME` and gives that folder to the container. **No credential
+reaches the silo**, only the mounted folder.
 
 ## How volumes are laid out
 
-**One JuiceFS file system per class; one folder per Kevaso volume**, `volumes/SILO-UID/VOLUME`
-(the volume's handle). The controller side keeps the class's root mounted in its state folder
-(`/var/lib/kevaso-provider-juicefs/mnt/CLASS`) to create and delete those folders; the node side
+**One JuiceFS file system per StorageClass; one folder per Kevaso volume**,
+`volumes/SILO-UID/VOLUME` (the volume's handle). The controller side keeps each file system's root
+mounted in its state folder (`/var/lib/kevaso-provider-juicefs/mnt/KEY`, where KEY is a short hash
+of the metadata URL and the file system's name) to create and delete those folders; the node side
 mounts just the volume's folder (`juicefs mount --subdir`), so a silo never sees another's files.
-One file system per class (not per volume) means one `juicefs format`, one metadata database and one
-bucket prefix per class, and one cache per class on each host.
+One file system per StorageClass (not per volume) means one `juicefs format`, one metadata database
+and one bucket prefix per StorageClass, and one cache per file system on each host
+(`/var/cache/kevaso-juicefs/KEY`).
 
 ## Who can reach what
 
-**Root on any worker running the node side can read, change and delete every volume of the class,
-in the whole cluster**, not only the volumes of the silos on that worker. The node side holds the
-class's own credentials (the bucket's key pair and the metadata password), which open the whole
-JuiceFS file system; a silo gets only its volume's folder, but whoever is root on its host gets all
-of them. So a class is one trust domain: put on one class only silos whose hosts you trust with
-each other's data, and give tenants that must not share a host's reach classes of their own (each
-its own file system, metadata database and bucket credentials).
+**Root on any worker running the node side can read, change and delete every volume of the
+StorageClass, in the whole cluster**, not only the volumes of the silos on that worker. The node
+side gets the StorageClass's secret (the bucket's key pair and the metadata password) with each
+mount, and it opens the whole JuiceFS file system; a silo gets only its volume's folder, but
+whoever is root on its host gets all of them. So a StorageClass is one trust domain: put on one
+only silos whose hosts you trust with each other's data, and give tenants that must not share a
+host's reach StorageClasses of their own (each its own file system, metadata database and bucket
+credentials).
 
 Two more limits, not yet tested on real machines (`juicefs/realhost_linux_test.go` checks them on
 a Linux host with `juicefs`; see [Test](#test)):
 
-- **JuiceFS's control file.** A silo's mount is a sub-folder of the class's file system, with
-  JuiceFS's own files (`.control` and the like) renamed `.jfs.*` and hidden from listings, but still
-  there by name. If the control file takes inode numbers, root in a silo may reach a sibling
-  volume's files through it.
+- **JuiceFS's control file.** A silo's mount is a sub-folder of the file system, with JuiceFS's own
+  files (`.control` and the like) renamed `.jfs.*` and hidden from listings, but still there by
+  name. If the control file takes inode numbers, root in a silo may reach a sibling volume's files
+  through it.
 - **Late writes after a fence.** When a host is cut off and its silo is fenced, the silo's processes
   are killed, not the host's JuiceFS client: what it had written and not yet committed may be
   committed when that host's client runs again, after the silo started elsewhere and wrote there.
 
-Until those are settled, don't put on a JuiceFS class data that one tenant must not read of
+Until those are settled, don't put on a JuiceFS StorageClass data that one tenant must not read of
 another's, or that must not take a stale write after a move.
 
 ## Configuration
 
-`--config FILE` (JSON, not secret: credentials are only named):
+### The StorageClass: one file system
 
-```json
-{
-  "classes": [{
-    "name": "juicefs",
-    "metadata": "postgres://juicefs@10.63.0.1:5432/juicefs",
-    "storage": "s3",
-    "bucket": "https://objects.example.com/volumes",
-    "credentials": {
-      "accessKey": { "name": "juicefs", "key": "access-key" },
-      "secretKey": { "name": "juicefs", "key": "secret-key" },
-      "metaPassword": { "name": "juicefs", "key": "metadata-password" }
-    }
-  }]
-}
+Each StorageClass naming the driver `juicefs` is one JuiceFS file system. Its parameters say where
+it is (not secret):
+
+| Parameter | |
+|---|---|
+| `metadataURL` | the metadata engine (Postgres, Redis, …), **without** a password: a call is refused if the URL holds one. Required |
+| `bucket` | the object store's URL. Required |
+| `storage` | the object store's type (default `s3`) |
+| `fileSystem` | the JuiceFS file system's name (default `kevaso`) |
+| `cacheSizeMiB` | the node side's local cache size (default juicefs's) |
+
+An unknown parameter is refused (a typo would otherwise be a default silently taken).
+
+Its `secretRef` names a Secret in `kevaso-system` whose keys are each optional:
+
+| Key | juicefs's environment |
+|---|---|
+| `access-key` | `ACCESS_KEY` |
+| `secret-key` | `SECRET_KEY` |
+| `meta-password` | `META_PASSWORD` |
+
+kevasod hands the parameters and the secret with every call, to either side; they reach the
+`juicefs` command through its environment, never its arguments or a log line.
+
+```yaml
+apiVersion: kevaso/v1
+kind: StorageClass
+metadata:
+  name: juicefs
+spec:
+  provider: juicefs
+  driver: juicefs
+  allowVolumeExpansion: true
+  parameters:
+    metadataURL: postgres://juicefs@10.63.0.1:5432/juicefs
+    bucket: https://objects.example.com/kevaso-volumes
+  secretRef:
+    name: juicefs
 ```
 
-| Field | |
+### The Provider
+
+The Provider's `spec.config` (all optional, not secret):
+
+| Key | |
 |---|---|
-| `name` | the storage class (silos use it as `volumes[].class`) |
-| `metadata` | the metadata engine (Postgres, Redis, …), **without** a password: the config is refused if the URL holds one |
-| `storage`, `bucket` | the object store's type (default `s3`) and URL |
-| `fileSystem` | the JuiceFS file system's name (default `kevaso`) |
-| `cacheDir`, `cacheSizeMiB` | the node side's local cache (default `/var/cache/kevaso-juicefs/CLASS`) |
-| `credentials` | where the bucket's key pair and the metadata password are: each a cluster secret's `name` and one of its keys (`key`, default `value`); each optional. Install passes each cluster secret's name with `--cluster-secret` |
-| `stateDir`, `volumesDir` | the controller side's folder, and the folder the node side mounts under (kevasod's, `/var/lib/kevaso/volumes`) |
+| `stateDir` | the controller side's folder (default `/var/lib/kevaso-provider-juicefs`) |
+| `volumesDir` | the folder the node side mounts under (default kevasod's, `/var/lib/kevaso/volumes`) |
+| `juicefsBinary` | the `juicefs` command (default `juicefs`, on PATH; 1.4 or later) |
 
-The credentials reach the `juicefs` command through its environment (`ACCESS_KEY`, `SECRET_KEY`,
-`META_PASSWORD`), never its arguments. The host keeps each cluster secret as a folder with one file
-per key, and systemd loads each key as the credential `NAME_KEY` (`juicefs_access-key`). Outside
-systemd, `KEVASO_JUICEFS_CREDENTIALS_DIR` names a folder holding one file per credential, named the
-same way.
+The Provider has no secret of its own: each StorageClass brings its file system's.
 
-**The metadata database matters:** every host using the class must reach it. While it's down, calls
-into the volumes **wait** (no error), and go on once it's back; but the JuiceFS client gives up after
-about 40 s of retries, and from then on they **fail** (an I/O error) until it's back (seen on Linodes
-with JuiceFS 1.4.2 and Postgres 16: a 29 s outage was waited out, an 83 s one failed writes after
-40 s). The silo isn't marked failed: its status says `VolumesResponding=False`, `NotAnswering` while
-calls wait and `Failing` with the error once they fail, and `True` again when they answer.
+**The metadata database matters:** every host using the StorageClass must reach it. While it's
+down, calls into the volumes **wait** (no error), and go on once it's back; but the JuiceFS client
+gives up after about 40 s of retries, and from then on they **fail** (an I/O error) until it's back
+(seen on Linodes with JuiceFS 1.4.2 and Postgres 16: a 29 s outage was waited out, an 83 s one
+failed writes after 40 s). The silo isn't marked failed: its status says `VolumesResponding=False`,
+`NotAnswering` while calls wait and `Failing` with the error once they fail, and `True` again when
+they answer.
 
 ## Sizes
 
 A volume's `size` is a JuiceFS **directory quota** on its folder (`juicefs quota set --capacity`,
-whole GiB, rounded up): writes past it fail. Growing the size in the silo's spec grows the quota at
-once, on every host, with the silo running. **A volume needs a size**: one without is refused (the
-silo's `status.volumes` says so, and what to give it), since without a quota nothing would stop one
-volume filling the class's bucket for every other.
+whole GiB, rounded up): writes past it fail. On a class with `allowVolumeExpansion: true` (the
+example's), raising a claim's `spec.size` raises the quota (KSI ExpandVolume) at once, on every host,
+with the silo running and nothing to do on the node side; a size never goes down. Core's default is
+`false`: a class without it refuses a bigger size. **A volume needs a size**: one without is refused
+(the silo's `status.volumes` says so, and what to give it), since without a quota nothing would stop
+one volume filling the file system's bucket for every other.
+
+## Deleting a volume
+
+Deleting a volume (its claim, with `reclaimPolicy: Delete`) removes its folder; the file system is
+formatted with `--trash-days 0`, so every object a file of it referenced goes at once. What a folder
+can't hold are **leaked objects**: chunks uploaded by writes that never committed (the metadata
+database went down mid-write, a client was killed). No file has them, so the controller side runs
+`juicefs gc --delete` on the class's whole file system after a delete, in the background (the delete
+never waits for it): once about 30 s later, so deletes close together share one run, and once more
+65 minutes later. gc never touches an object modified in the last hour (JuiceFS's own safety window,
+left as it is), so another volume's write still in flight is never taken for a leak; the second run
+gets what leaked just before the delete. The controller side logs each run's summary (`scanned N
+objects, … L leaked (B bytes), … S skipped (B bytes)`), never the rest of gc's output.
 
 ## Install
 
-Both sides mount FUSE file systems as root, so they need more than a plugin's default unit. The
-package says exactly what, in [`kevaso-plugin.json`](kevaso-plugin.json); `kvoadm plugin install
---manifest` shows it and writes a unit that grants that and nothing more:
+Both sides mount FUSE file systems as root, so they need more than a side's default unit. The
+Provider says exactly what, and a cluster admin applying it grants that and nothing more:
 
 | Side | Gets | Why |
 |---|---|---|
-| controller (`serve`) | root, `CAP_SYS_ADMIN` only, `/dev/fuse` only, its own mount namespace, writes only `/var/lib/kevaso-provider-juicefs` | it mounts each class's root privately, to make and remove volumes' folders |
-| node (`node`) | root, `CAP_SYS_ADMIN` only, `/dev/fuse` only, **the host's mount namespace** | its mounts must be the host's: kevasod, the container runtimes and virtiofsd (for microVMs) use them |
+| controller | root, `CAP_SYS_ADMIN` only, `/dev/fuse` only, its own mount namespace, writes only `/var/lib/kevaso-provider-juicefs` | it mounts each file system's root privately, to make and remove volumes' folders |
+| node | root, `CAP_SYS_ADMIN` only, `/dev/fuse` only, **the host's mounts** (`hostMounts`) | its mounts must be the host's: kevasod, the container runtimes and virtiofsd (for microVMs) use them |
 
-The node side's unit keeps `KillMode=process`, so restarting the plugin doesn't kill the `juicefs`
-daemons serving silos' volumes (it finds its mounts again in the host's mount table).
-
-Create one cluster secret holding the three credentials as keys, then allow exactly that name. Both sides need it, so the binding names both service accounts in the namespace `kevaso-system`: `plugin-juicefs` for the controller side and `plugin-juicefs-node` for the node side. A host fetches a value for a side only when that side's account may read the name.
+Build the binaries, serve `bin/` where the hosts can fetch it, and write the Provider with their
+URLs and sha256s:
 
 ```bash
-kvo create clustersecret juicefs --from-file access-key=bucket-access-key.txt --from-file secret-key=bucket-secret-key.txt --from-file metadata-password=metadata-password.txt
+make build
+make provider.yaml BASE_URL=http://HOST:8000   # writes bin/provider.yaml
 ```
 
-Save this as `juicefs-secrets.yaml`. `resourceNames` lists exactly that name.
-
-```yaml
-apiVersion: kevaso/v1
-kind: ClusterRole
-metadata: { name: juicefs-secrets }
-rules:
-  - verbs: [get]
-    resources: [clustersecrets/value]
-    resourceNames: [juicefs]
----
-apiVersion: kevaso/v1
-kind: ClusterRoleBinding
-metadata: { name: juicefs-secrets }
-roleRef: { kind: ClusterRole, name: juicefs-secrets }
-subjects:
-  - { kind: ServiceAccount, name: plugin-juicefs, namespace: kevaso-system }
-  - { kind: ServiceAccount, name: plugin-juicefs-node, namespace: kevaso-system }
-```
+Create the StorageClass's Secret in `kevaso-system` (the keys `access-key`, `secret-key` and
+`meta-password`), edit the example StorageClass in `bin/provider.yaml` (its `metadataURL` and
+`bucket`), and apply it:
 
 ```bash
-kvo apply -f juicefs-secrets.yaml
+kvo apply -f bin/provider.yaml
 ```
 
-```bash
-kvoadm plugin install root@cp-1 \
-    --name juicefs \
-    --binary bin/kevaso-provider-juicefs-linux-amd64 \
-    --manifest kevaso-plugin.json --yes \
-    --config juicefs.json \
-    --cluster-secret juicefs
-```
-
-```bash
-kvoadm plugin install root@hv-1 \
-    --name juicefs \
-    --side node \
-    --binary bin/kevaso-provider-juicefs-linux-amd64 \
-    --manifest kevaso-plugin.json --yes \
-    --config juicefs.json \
-    --cluster-secret juicefs
-```
-
-Install creates the service account of the side it installs (`plugin-juicefs`, or `plugin-juicefs-node` with `--side node`) in the namespace `kevaso-system` and prints the account to bind. It records the name. It does not copy the files. Each host fetches the keys and keeps copies only root can read. The plugin reads each key from its credential directory as `juicefs_KEY`.
-
-To replace one key (the others stay):
-
-```bash
-kvo set clustersecret juicefs --from-file secret-key=bucket-secret-key.txt
-```
-
-Each host writes the new copy and restarts the plugin. The same bytes again leave the plugin running.
+kevasod on each matching host fetches the side, checks its sha256 and runs it; the Provider's
+status says how each host's side is doing. The `juicefs` binary must be on the hosts' PATH (or the
+config's `juicefsBinary`).
 
 ## microVMs
 
 A `cloud-hypervisor` silo gets a JuiceFS volume as a folder shared over **virtiofs**: the node side
 mounts it on the host, one locked-down virtiofsd serves it to the VM, the guest mounts it by tag.
-No credential enters the VM (research E029). Its own disk can live on a JuiceFS class too
+No credential enters the VM (research E029). Its own disk can live on a JuiceFS StorageClass too
 (`disk.class: juicefs`): an image file on the volume, booted by one host at a time, so the VM moves
 anywhere with its data.
 
 ## Build
 
 ```bash
-make build
+make build   # bin/kevaso-provider-juicefs-linux-{amd64,arm64}
 ```
-
-The `juicefs` binary (1.4 or later) must be on the hosts' PATH, or given with `--juicefs`.
 
 ## Test
 
@@ -199,8 +192,8 @@ The `juicefs` binary (1.4 or later) must be on the hosts' PATH, or given with `-
 make test
 ```
 
-`juicefs` is faked; the plugin protocol's conformance suite (`kplugintest.Conformance`, from core)
-runs against both sides.
+`juicefs` is faked; core's driver conformance suite (`drivertest.Conformance`) runs against both
+sides over the wire.
 
 On a Linux host with `juicefs` on PATH and `/dev/fuse`, as root, `juicefs/realhost_linux_test.go`
 runs the real command over a SQLite file and a local folder (no database server, no bucket) and
@@ -210,20 +203,16 @@ checks what the fakes can't:
 sudo KEVASO_JUICEFS_REAL=1 go test -count=1 -v -run TestRealHost ./juicefs/
 ```
 
-On real machines, `test/e2e` (build tag `e2e`) runs the class end to end on Linodes: a backends
-Linode (Postgres for the metadata, SeaweedFS for the bucket, firewalled to the cluster), a control
-plane and two docker workers, then a silo's volume formatted, mounted, sized, moved, and after
-its host is powered off moved by a person, cut off from its database, and deleted. It costs money and needs a
-Linode API token; its machines and sweeps are the Linode provider's (`linodetest`), so it builds in a
-workspace with that provider next to this one (`bash core/hack/workspace.sh`).
+On real machines, `test/e2e` (build tag `e2e`) runs the driver end to end on Linodes, with the
+Linode provider's `linodetest` bed. It costs money and needs a Linode API token:
 
 ```bash
-KEVASO_LINODE_TOKEN_FILE=~/linode-token.txt go test -tags e2e -count=1 -v -timeout 100m -run TestJuiceFS ./test/e2e/
+KEVASO_LINODE_TOKEN_FILE=~/linode-token.txt make e2e
 ```
 
 ## Not yet
 
-- **Checked on real machines with containers only** (`test/e2e`, Linodes): microVMs over virtiofs
-  and a root disk on the class need KVM (core's `docs/notes/virtiofs-real-machine-checklist.md`).
+- **microVMs over virtiofs and a root disk on the driver** need KVM (core's
+  `docs/notes/virtiofs-real-machine-checklist.md`).
 - **Volumes shared by several silos** (`accessMode: shared`): the API has no such field yet.
 - **Running the metadata database**: bring your own, or a silo in `kevaso-system`.
