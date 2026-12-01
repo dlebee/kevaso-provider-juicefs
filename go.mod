@@ -5,7 +5,7 @@ go 1.27
 toolchain go1.27.4
 
 require (
-	kevaso.com/core/sdk v0.0.0-20261130225145-72c2f46aa4bc
+	kevaso.com/core/sdk v0.0.0-20261201034305-162cae2f2c98
 	kevaso.com/provider-linode v0.0.0-20261116051946-5845e14c1170
 )
 
