@@ -27,10 +27,11 @@ import (
 //
 // Bucket layout, per volume NAME (kvo-…, derived from the volume's ID):
 //
-//	NAME/…                       JuiceFS's own objects (chunks/, juicefs_uuid)
-//	NAME/kevaso/volume.json      the volume's record: its ID and size (the controller side writes it)
-//	NAME/kevaso/lease            the lease
-//	NAME/kevaso/litestream/…     Litestream's replica of the metadata
+//	NAME/…                       JuiceFS's own objects (chunks/, juicefs_uuid); juicefs format wants
+//	                             this prefix empty, so Kevaso's own objects are beside it:
+//	kevaso/NAME/volume.json      the volume's record: its ID and size (the controller side writes it)
+//	kevaso/NAME/lease            the lease
+//	kevaso/NAME/litestream/…     Litestream's replica of the metadata
 //
 // The controller side writes the record and deletes volumes; it never touches the metadata. The
 // node side does everything else (node.go, keeper.go): take the lease, restore the metadata (or
@@ -156,9 +157,23 @@ func VolumeName(id string) string {
 }
 
 // The volume's keys in the bucket.
-func recordKey(name string) string      { return name + "/kevaso/volume.json" }
-func leaseKey(name string) string       { return name + "/kevaso/lease" }
-func litestreamPath(name string) string { return name + "/kevaso/litestream" }
+func kevasoPrefix(name string) string   { return "kevaso/" + name + "/" }
+func recordKey(name string) string      { return kevasoPrefix(name) + "volume.json" }
+func leaseKey(name string) string       { return kevasoPrefix(name) + "lease" }
+func litestreamPath(name string) string { return kevasoPrefix(name) + "litestream" }
+
+// volumeKeys is every object of the volume: JuiceFS's and Kevaso's (max as Store.List, per prefix).
+func volumeKeys(ctx context.Context, s Store, name string, max int) ([]string, error) {
+	var keys []string
+	for _, prefix := range []string{name + "/", kevasoPrefix(name)} {
+		k, err := s.List(ctx, prefix, max)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, k...)
+	}
+	return keys, nil
+}
 
 // Record is a replicated volume's record in the bucket.
 type Record struct {
@@ -392,7 +407,7 @@ func (p *Provider) deleteReplicated(ctx context.Context, ref ksi.VolumeRef) erro
 		}
 		p.rep.mu.Unlock()
 		gctx, cancel := bound(ctx, p.CallTimeout)
-		objs, err := s.List(gctx, name+"/", 1)
+		objs, err := volumeKeys(gctx, s, name, 1)
 		cancel()
 		if err != nil {
 			return err
@@ -445,7 +460,7 @@ func (p *Provider) removeVolume(s Store, r Replicated, id, name, key string, don
 				return err
 			}
 		}
-		keys, err := s.List(ctx, name+"/", 0)
+		keys, err := volumeKeys(ctx, s, name, 0)
 		if err != nil {
 			return err
 		}

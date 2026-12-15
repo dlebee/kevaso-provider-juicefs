@@ -90,7 +90,7 @@ func (k *Keeper) lsConf() string { return filepath.Join(k.Spec.Dir, "litestream.
 func (k *Keeper) env() []string  { return append(k.r.Env(), "AWS_REGION="+k.r.Region) }
 
 // LitestreamConfig is Litestream's configuration for a volume: its metadata replicated to
-// NAME/kevaso/litestream every SyncInterval. The key pair is read from Litestream's environment
+// kevaso/NAME/litestream every SyncInterval. The key pair is read from Litestream's environment
 // (it expands ${…}), never written in the file.
 func LitestreamConfig(r Replicated, name, db string) string {
 	return fmt.Sprintf(`dbs:
@@ -274,9 +274,8 @@ func (k *Keeper) fresh(ctx context.Context) error {
 	var stale []string
 	for _, key := range keys {
 		switch {
-		case strings.HasPrefix(key, k.name+"/kevaso/"):
 		case strings.HasPrefix(key, k.name+"/chunks/"):
-			return fmt.Errorf("volume %s has data in the bucket but no metadata replica (%s/kevaso/litestream is empty): refusing to format it again", k.Spec.ID, k.name)
+			return fmt.Errorf("volume %s has data in the bucket but no metadata replica (%s is empty): refusing to format it again", k.Spec.ID, litestreamPath(k.name))
 		default:
 			stale = append(stale, key)
 		}

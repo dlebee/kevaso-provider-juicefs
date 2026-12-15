@@ -170,6 +170,10 @@ func TestReplicatedRecord(t *testing.T) {
 	if rec != (Record{ID: "u1/data", SizeGiB: 2}) {
 		t.Fatalf("record %+v", rec)
 	}
+	// juicefs format refuses a prefix with anything in it: Kevaso's objects are never in NAME/.
+	if keys := s.keys(name + "/"); len(keys) != 0 {
+		t.Fatalf("Kevaso's objects in the volume's JuiceFS prefix: %v", keys)
+	}
 	if st, err := p.EnsureVolume(ctx, repVol("u1/data", 1<<30)); err != nil || st.SizeBytes != 2<<30 {
 		t.Fatalf("smaller: %+v %v", st, err)
 	}
@@ -216,8 +220,8 @@ func TestReplicatedDelete(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "still mounted") {
 		t.Fatalf("renewed lease: %v", err)
 	}
-	if len(s.keys(name+"/")) != 4 {
-		t.Fatalf("objects removed: %v", s.keys(name+"/"))
+	if n := len(s.keys("")); n != 4 {
+		t.Fatalf("objects removed: %v", s.keys(""))
 	}
 	p.Sleep = c.Sleep // w1 died: nobody renews
 	if err := waitDelete(p, repRef(st.Handle)); err != nil {
@@ -474,7 +478,7 @@ func TestKeeperNewVolume(t *testing.T) {
 		t.Fatalf("mount %v", jfs.args)
 	}
 	conf, _ := os.ReadFile(b.k.lsConf())
-	for _, want := range []string{"path: " + name + "/kevaso/litestream", "sync-interval: 1s", "${SECRET_KEY}", "bucket: kevaso-volumes", "endpoint: https://s3.us-east-va.example.com"} {
+	for _, want := range []string{"path: kevaso/" + name + "/litestream", "sync-interval: 1s", "${SECRET_KEY}", "bucket: kevaso-volumes", "endpoint: https://s3.us-east-va.example.com"} {
 		if !strings.Contains(string(conf), want) {
 			t.Fatalf("litestream.yml lacks %q:\n%s", want, conf)
 		}
