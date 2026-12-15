@@ -63,7 +63,7 @@ func (n *Node) checkPath(p string) (string, error) {
 
 // MountVolume implements ksi.Node.
 func (n *Node) MountVolume(ctx context.Context, m ksi.NodeMount) error {
-	if m.Class == ReplicatedDriver {
+	if m.Class == Driver && isReplicated(m.Parameters) {
 		return n.mountReplicated(ctx, m)
 	}
 	if err := driverOf(m.Class); err != nil {
@@ -76,7 +76,7 @@ func (n *Node) MountVolume(ctx context.Context, m ksi.NodeMount) error {
 	if err != nil {
 		return err
 	}
-	fs, err := ParamsFrom(m.Parameters, m.Secrets)
+	fs, err := ParamsFrom(m.Parameters)
 	if err != nil {
 		return err
 	}

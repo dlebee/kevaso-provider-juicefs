@@ -15,7 +15,7 @@ import (
 	"github.com/aws/smithy-go"
 )
 
-// Store is the few object calls the replicated driver makes on its bucket itself (JuiceFS and
+// Store is the few object calls replicated metadata makes on its bucket itself (JuiceFS and
 // Litestream make their own): a volume's record and lease, and removing a volume's objects. S3 is
 // the real one; tests use a fake.
 type Store interface {

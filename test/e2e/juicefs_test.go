@@ -321,11 +321,18 @@ metadata: { name: juicefs }
 spec:
   provider: juicefs
   driver: juicefs
-  parameters: { metadataURL: %q, bucket: %q }
-  secretRef: { name: juicefs }
+  parameters:
+    data:
+      bucket: %q
+      accessKey: { secretRef: { name: juicefs, key: access-key } }
+      secretKey: { secretRef: { name: juicefs, key: secret-key } }
+    metadata:
+      postgres:
+        url: %q
+        password: { secretRef: { name: juicefs, key: meta-password } }
   reclaimPolicy: Delete   # a claim deleted deletes its volume's folder and objects
   allowVolumeExpansion: true   # a claim's size may go up (ExpandVolume: its quota raised)
-`, meta, bucket), "apply", "-f", "-")
+`, bucket, meta), "apply", "-f", "-")
 	// The controller side runs on one worker: the active one.
 	activeController := func() linodetest.Machine {
 		t.Helper()

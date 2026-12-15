@@ -2,6 +2,7 @@ package juicefs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,14 +26,13 @@ import (
 
 // KeepSpec is what the node side hands a keeper, on its standard input (it holds the secret).
 type KeepSpec struct {
-	ID         string            `json:"id"`   // the volume's ID (UID/NAME)
-	Path       string            `json:"path"` // where to mount it
-	Parameters map[string]string `json:"parameters"`
-	Secrets    map[string][]byte `json:"secrets"`
-	Holder     string            `json:"holder"`     // this host, as the lease names it
-	Dir        string            `json:"dir"`        // the volume's folder on this host (its metadata, logs)
-	JuiceFS    string            `json:"juicefs"`    // the juicefs command
-	Litestream string            `json:"litestream"` // the litestream command
+	ID         string          `json:"id"`         // the volume's ID (UID/NAME)
+	Path       string          `json:"path"`       // where to mount it
+	Parameters json.RawMessage `json:"parameters"` // the StorageClass's, secrets in them
+	Holder     string          `json:"holder"`     // this host, as the lease names it
+	Dir        string          `json:"dir"`        // the volume's folder on this host (its metadata, logs)
+	JuiceFS    string          `json:"juicefs"`    // the juicefs command
+	Litestream string          `json:"litestream"` // the litestream command
 }
 
 // recordPoll is how often a keeper reads the volume's record, to apply a bigger size.
@@ -155,7 +155,7 @@ func (k *Keeper) Run(ctx context.Context, ready func(error)) error {
 		}
 		return err
 	}
-	r, err := ReplicatedFrom(k.Spec.Parameters, k.Spec.Secrets)
+	r, err := ReplicatedFrom(k.Spec.Parameters)
 	if err != nil {
 		return fail(err)
 	}

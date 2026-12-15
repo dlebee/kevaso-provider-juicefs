@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,12 +17,12 @@ import (
 	"kevaso.com/core/sdk/ksi"
 )
 
-// The replicated driver (research D001, E043, E061–E064): every volume is a JuiceFS file system
+// Replicated metadata (parameters.metadata.replicated; research D001, E043, E061–E065): every volume is a JuiceFS file system
 // of its own, its metadata in a SQLite file on the host that mounts it, replicated continuously to
 // the bucket by Litestream, its data in the same bucket. No metadata server. One host writes at a
 // time, held to it by a lease object in the bucket (lease.go). On another host the volume is
 // restored from the bucket: a hard crash of its host loses the last second or so of writes
-// (E061: 0.5–0.9 s with Litestream's 1 s sync).
+// (E061: 0.5–0.9 s with Litestream's 1 s sync on a LAN bucket; up to ~3 s on OVHcloud).
 //
 // Bucket layout, per volume NAME (kvo-…, derived from the volume's ID):
 //
@@ -36,18 +35,6 @@ import (
 // The controller side writes the record and deletes volumes; it never touches the metadata. The
 // node side does everything else (node.go, keeper.go): take the lease, restore the metadata (or
 // format the file system, the first time), start Litestream, mount, keep the lease.
-
-// ReplicatedDriver is the replicated driver's name (a StorageClass's spec.driver).
-const ReplicatedDriver = "juicefs-replicated"
-
-// The replicated driver's StorageClass parameters (bucket and cacheSizeMiB as the juicefs
-// driver's).
-const (
-	ParamRegion    = "region"
-	ParamTrashDays = "trashDays"
-)
-
-var replicatedParams = []string{ParamBucket, ParamRegion, ParamTrashDays, ParamCacheSizeMiB}
 
 // Fixed for every replicated volume.
 const (
@@ -83,48 +70,6 @@ func (r Replicated) Env() []string {
 	return env
 }
 
-// ReplicatedFrom reads a call's replicated StorageClass: bucket required, a path-style URL
-// (https://ENDPOINT/BUCKET, as JuiceFS and Litestream both take it); region default us-east-1;
-// trashDays default 1, never 0 (E043: a restored volume's older metadata still uses chunks that
-// were deleted after it; trash keeps them); cacheSizeMiB. The secret's access-key and secret-key.
-func ReplicatedFrom(parameters map[string]string, secrets map[string][]byte) (Replicated, error) {
-	for k := range parameters {
-		if !slices.Contains(replicatedParams, k) {
-			return Replicated{}, fmt.Errorf("StorageClass parameter %q: unknown for %s (%s)", k, ReplicatedDriver, strings.Join(replicatedParams, ", "))
-		}
-	}
-	r := Replicated{Bucket: parameters[ParamBucket], Region: parameters[ParamRegion], TrashDays: 1}
-	if r.Bucket == "" {
-		return Replicated{}, fmt.Errorf("the StorageClass has no parameter %s (the bucket's URL, https://ENDPOINT/BUCKET)", ParamBucket)
-	}
-	u, err := url.Parse(r.Bucket)
-	name := strings.Trim(u.EscapedPath(), "/")
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || name == "" || strings.Contains(name, "/") || u.RawQuery != "" {
-		return Replicated{}, fmt.Errorf("the StorageClass's %s %q: want https://ENDPOINT/BUCKET (path-style, no prefix)", ParamBucket, r.Bucket)
-	}
-	r.Endpoint, r.BucketName = u.Scheme+"://"+u.Host, name
-	if r.Region == "" {
-		r.Region = "us-east-1"
-	}
-	if s := parameters[ParamTrashDays]; s != "" {
-		n, err := strconv.Atoi(s)
-		if err != nil || n < 1 {
-			return Replicated{}, fmt.Errorf("the StorageClass's %s %q: want 1 or more (a restore needs the trash: chunks its metadata still uses)", ParamTrashDays, s)
-		}
-		r.TrashDays = n
-	}
-	if s := parameters[ParamCacheSizeMiB]; s != "" {
-		n, err := strconv.Atoi(s)
-		if err != nil || n < 0 {
-			return Replicated{}, fmt.Errorf("the StorageClass's %s %q: want a whole number of MiB", ParamCacheSizeMiB, s)
-		}
-		r.CacheSizeMiB = n
-	}
-	r.AccessKey = strings.TrimRight(string(secrets["access-key"]), "\r\n")
-	r.SecretKey = strings.TrimRight(string(secrets["secret-key"]), "\r\n")
-	return r, nil
-}
-
 // replicatedPrefix starts every replicated volume's handle: replicated/UID/NAME.
 const replicatedPrefix = "replicated/"
 
@@ -141,7 +86,7 @@ func ReplicatedHandleFor(id string) (string, error) {
 func checkReplicatedHandle(h string) (string, error) {
 	id, ok := strings.CutPrefix(h, replicatedPrefix)
 	if !ok {
-		return "", fmt.Errorf("handle %q isn't one of %s's: %w", h, ReplicatedDriver, driver.ErrNotFound)
+		return "", fmt.Errorf("handle %q isn't a replicated volume's: %w", h, driver.ErrNotFound)
 	}
 	if _, err := HandleFor(id); err != nil {
 		return "", fmt.Errorf("handle %q: %w", h, driver.ErrNotFound)
@@ -194,13 +139,9 @@ func readRecord(ctx context.Context, s Store, name string) (Record, string, erro
 	return r, etag, nil
 }
 
-// replicatedClass is the replicated driver as GetInfo says it: global, mounted by the node side.
-var replicatedClass = ksi.Class{Name: ReplicatedDriver, Topology: ksi.TopologyGlobal, Reach: ksi.ReachMount,
-	Description: "JuiceFS volumes with no metadata server: metadata on the host, replicated to the bucket; a host's crash loses about the last second of writes"}
-
 // ── the controller side ──
 
-// replicatedState is the controller side's for the replicated driver.
+// replicatedState is the controller side's for replicated metadata.
 type replicatedState struct {
 	mu       sync.Mutex
 	probed   map[string]bool          // bucket URL → honours conditional writes
@@ -226,14 +167,14 @@ func ProbeConditional(ctx context.Context, s Store, key string) error {
 		return fmt.Errorf("probing the bucket: create: %w", err)
 	}
 	if _, err := s.Put(ctx, key, []byte("two"), ""); !errors.Is(err, errPrecondition) {
-		return fmt.Errorf("the bucket doesn't refuse a create-only write over an object (If-None-Match: *; got %v): it can't hold a %s lease", err, ReplicatedDriver)
+		return fmt.Errorf("the bucket doesn't refuse a create-only write over an object (If-None-Match: *; got %v): it can't hold a replicated volume's lease", err)
 	}
 	e2, err := s.Put(ctx, key, []byte("three"), e1)
 	if err != nil {
 		return fmt.Errorf("probing the bucket: a write with the right ETag: %w", err)
 	}
 	if _, err := s.Put(ctx, key, []byte("four"), e1); !errors.Is(err, errPrecondition) {
-		return fmt.Errorf("the bucket doesn't refuse a write with a stale ETag (If-Match; got %v): it can't hold a %s lease", err, ReplicatedDriver)
+		return fmt.Errorf("the bucket doesn't refuse a write with a stale ETag (If-Match; got %v): it can't hold a replicated volume's lease", err)
 	}
 	if b, e, err := s.Get(ctx, key); err != nil || string(b) != "three" || e != e2 {
 		return fmt.Errorf("probing the bucket: read back %q (ETag %s, want %s): %v", b, e, e2, err)
@@ -278,7 +219,7 @@ func (p *Provider) ensureReplicated(ctx context.Context, v ksi.Volume) (ksi.Volu
 	if v.SizeBytes <= 0 {
 		return ksi.VolumeStatus{}, fmt.Errorf("volume %s needs a size: give it one in the silo's volumes[].size (e.g. 10Gi); a JuiceFS volume is held to it", h)
 	}
-	r, err := ReplicatedFrom(v.Parameters, v.Secrets)
+	r, err := ReplicatedFrom(v.Parameters)
 	if err != nil {
 		return ksi.VolumeStatus{}, err
 	}
@@ -345,7 +286,7 @@ func (p *Provider) getReplicated(ctx context.Context, ref ksi.VolumeRef) (ksi.Vo
 	if err != nil {
 		return ksi.VolumeStatus{}, err
 	}
-	r, err := ReplicatedFrom(ref.Parameters, ref.Secrets)
+	r, err := ReplicatedFrom(ref.Parameters)
 	if err != nil {
 		return ksi.VolumeStatus{}, err
 	}
@@ -372,7 +313,7 @@ func (p *Provider) expandReplicated(ctx context.Context, ref ksi.VolumeRef, size
 		return ksi.ExpandStatus{}, err
 	}
 	id, _ := checkReplicatedHandle(ref.Handle)
-	r, _ := ReplicatedFrom(ref.Parameters, ref.Secrets)
+	r, _ := ReplicatedFrom(ref.Parameters)
 	ctx, cancel := bound(ctx, p.CallTimeout)
 	defer cancel()
 	size, err := p.growRecord(ctx, p.store(r), VolumeName(id), id, QuotaGiB(sizeBytes), false)
@@ -390,7 +331,7 @@ func (p *Provider) deleteReplicated(ctx context.Context, ref ksi.VolumeRef) erro
 	if err != nil {
 		return err
 	}
-	r, err := ReplicatedFrom(ref.Parameters, ref.Secrets)
+	r, err := ReplicatedFrom(ref.Parameters)
 	if err != nil {
 		return err
 	}

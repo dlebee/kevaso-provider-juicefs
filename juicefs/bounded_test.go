@@ -33,7 +33,7 @@ func TestAStalledCommandHoldsUpNothingElse(t *testing.T) {
 	start := time.Now()
 	go func() {
 		v := vol("uid-1/data", 1<<30)
-		v.Parameters = map[string]string{ParamMetadataURL: stalledMeta, ParamBucket: "https://s3.example.com/b"}
+		v.Parameters = pgClass(stalledMeta, "https://s3.example.com/b", nil)
 		_, err := p.EnsureVolume(context.Background(), v)
 		done <- err
 	}()

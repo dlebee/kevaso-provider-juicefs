@@ -21,16 +21,17 @@ import (
 const testBucket = "https://s3.us-east-va.example.com/kevaso-volumes"
 
 var (
-	repParams  = map[string]string{ParamBucket: testBucket, ParamRegion: "us-east-va"}
-	repSecrets = map[string][]byte{"access-key": []byte("s3cr3t-access\n"), "secret-key": []byte("s3cr3t-secret")}
+	// repParams is a replicated class's parameters as the driver gets them (secrets in place).
+	repParams = classJSON(map[string]any{"bucket": testBucket, "region": "us-east-va", "accessKey": "s3cr3t-access\n", "secretKey": "s3cr3t-secret"},
+		map[string]any{"replicated": map[string]any{}})
 )
 
 func repVol(id string, size int64) ksi.Volume {
-	return ksi.Volume{Class: ReplicatedDriver, ID: id, SizeBytes: size, Parameters: repParams, Secrets: repSecrets}
+	return ksi.Volume{Class: Driver, ID: id, SizeBytes: size, Parameters: repParams}
 }
 
 func repRef(handle string) ksi.VolumeRef {
-	return ksi.VolumeRef{Class: ReplicatedDriver, Handle: handle, Parameters: repParams, Secrets: repSecrets}
+	return ksi.VolumeRef{Class: Driver, Handle: handle, Parameters: repParams}
 }
 
 // repProvider is the controller side on one fake bucket, its lease waits on a fake clock.
@@ -88,10 +89,9 @@ func TestReplicatedConformance(t *testing.T) {
 		Controller: repProvider(t, s),
 		Node:       repNode(t, cfg, run, &specs),
 		Parameters: repParams,
-		Secrets:    repSecrets,
 		MountDir:   cfg.VolumesDir,
 		Region:     "us-east-va",
-		Classes:    []string{ReplicatedDriver},
+		Classes:    []string{Driver},
 	})
 	if len(specs) == 0 {
 		t.Fatal("no keeper started")
@@ -102,31 +102,38 @@ func TestReplicatedConformance(t *testing.T) {
 }
 
 func TestReplicatedFrom(t *testing.T) {
+	rep := func(data, replicated string) json.RawMessage {
+		return json.RawMessage(`{"data": ` + data + `, "metadata": {"replicated": ` + replicated + `}}`)
+	}
 	for _, tc := range []struct {
 		name   string
-		params map[string]string
+		params json.RawMessage
 		want   string
 	}{
 		{"fine", repParams, ""},
-		{"no bucket", map[string]string{}, "no parameter bucket"},
-		{"a virtual-host bucket", map[string]string{ParamBucket: "https://kevaso-volumes.s3.example.com"}, "path-style"},
-		{"a prefix", map[string]string{ParamBucket: testBucket + "/vols"}, "path-style"},
-		{"not a URL", map[string]string{ParamBucket: "kevaso-volumes"}, "path-style"},
-		{"trash 0", map[string]string{ParamBucket: testBucket, ParamTrashDays: "0"}, "1 or more"},
-		{"trash 7", map[string]string{ParamBucket: testBucket, ParamTrashDays: "7"}, ""},
-		{"juicefs's metadata URL", map[string]string{ParamBucket: testBucket, ParamMetadataURL: testMeta}, "unknown"},
+		{"no bucket", rep(`{}`, `{}`), "no parameter data.bucket"},
+		{"a virtual-host bucket", rep(`{"bucket": "https://kevaso-volumes.s3.example.com"}`, `{}`), "path-style"},
+		{"a prefix", rep(`{"bucket": "`+testBucket+`/vols"}`, `{}`), "path-style"},
+		{"not a URL", rep(`{"bucket": "kevaso-volumes"}`, `{}`), "path-style"},
+		{"trash 0", rep(`{"bucket": "`+testBucket+`"}`, `{"trashDays": 0}`), "1 or more"},
+		{"trash 7", rep(`{"bucket": "`+testBucket+`"}`, `{"trashDays": 7}`), ""},
+		{"a typo", rep(`{"bucket": "`+testBucket+`"}`, `{"trashDay": 7}`), "unknown field"},
+		{"a postgres class", testParams, "a database, not replicated"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := ReplicatedFrom(tc.params, nil)
+			_, err := ReplicatedFrom(tc.params)
 			if (tc.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.want)) {
 				t.Fatalf("got %v, want %q", err, tc.want)
 			}
 		})
 	}
-	r, err := ReplicatedFrom(map[string]string{ParamBucket: testBucket}, repSecrets)
+	r, err := ReplicatedFrom(rep(`{"bucket": "`+testBucket+`", "accessKey": "s3cr3t-access\n", "secretKey": "s3cr3t-secret"}`, `{}`))
 	if err != nil || r.Endpoint != "https://s3.us-east-va.example.com" || r.BucketName != "kevaso-volumes" || r.Region != "us-east-1" || r.TrashDays != 1 ||
 		!slices.Equal(r.Env(), []string{"ACCESS_KEY=s3cr3t-access", "SECRET_KEY=s3cr3t-secret"}) {
 		t.Fatalf("defaults: %+v %v", r, err)
+	}
+	if !isReplicated(repParams) || isReplicated(testParams) || isReplicated(nil) {
+		t.Fatal("routing on metadata")
 	}
 	if n := VolumeName("u1/data"); len(n) != 24 || !strings.HasPrefix(n, "kvo-") || n == VolumeName("u1/datb") {
 		t.Fatalf("name %s", n)
@@ -260,8 +267,8 @@ func TestReplicatedNode(t *testing.T) {
 		}
 		return run.Umount(ctx, dir)
 	}
-	m := ksi.NodeMount{Class: ReplicatedDriver, Handle: "replicated/u1/data", ID: "u1/data", Path: filepath.Join(cfg.VolumesDir, "u1", "data"),
-		Parameters: repParams, Secrets: repSecrets}
+	m := ksi.NodeMount{Class: Driver, Handle: "replicated/u1/data", ID: "u1/data", Path: filepath.Join(cfg.VolumesDir, "u1", "data"),
+		Parameters: repParams}
 	if err := n.MountVolume(ctx, m); err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +278,7 @@ func TestReplicatedNode(t *testing.T) {
 	sp := specs[0]
 	host, _ := os.Hostname()
 	if sp.ID != "u1/data" || sp.Path != m.Path || sp.Holder != host || sp.Dir != filepath.Join(cfg.StateDir, "replicated", VolumeName("u1/data")) ||
-		sp.JuiceFS != "juicefs" || sp.Litestream != "litestream" || string(sp.Secrets["secret-key"]) != "s3cr3t-secret" {
+		sp.JuiceFS != "juicefs" || sp.Litestream != "litestream" || !strings.Contains(string(sp.Parameters), "s3cr3t-secret") {
 		t.Fatalf("spec %+v", sp)
 	}
 	if err := n.UnmountVolume(ctx, m); err != nil {
@@ -294,7 +301,7 @@ func TestReplicatedNode(t *testing.T) {
 	if err := n.MountVolume(ctx, m2); !errors.Is(err, driver.ErrInProgress) || !strings.Contains(err.Error(), "w2") {
 		t.Fatalf("held: %v", err)
 	}
-	if err := n.MountVolume(ctx, ksi.NodeMount{Class: ReplicatedDriver, Handle: "volumes/u1/data", Path: m.Path, Parameters: repParams}); !errors.Is(err, driver.ErrNotFound) {
+	if err := n.MountVolume(ctx, ksi.NodeMount{Class: Driver, Handle: "volumes/u1/data", Path: m.Path, Parameters: repParams}); !errors.Is(err, driver.ErrNotFound) {
 		t.Fatalf("a juicefs handle: %v", err)
 	}
 }
@@ -404,7 +411,7 @@ func newKeeperBed(t *testing.T, s *fakeStore) *keeperBed {
 	dir := t.TempDir()
 	path := filepath.Join(t.TempDir(), "u1", "data")
 	b.k = &Keeper{
-		Spec: KeepSpec{ID: "u1/data", Path: path, Parameters: repParams, Secrets: repSecrets, Holder: "w1", Dir: dir,
+		Spec: KeepSpec{ID: "u1/data", Path: path, Parameters: repParams, Holder: "w1", Dir: dir,
 			JuiceFS: "/usr/local/bin/juicefs", Litestream: "/usr/local/bin/litestream"},
 		Store: s, Procs: b.procs, Mounted: b.procs.Mounted, Stop: b.stop, Grace: time.Millisecond, Poll: 10 * time.Millisecond,
 		Unmount: func(dir string, detach bool) error {

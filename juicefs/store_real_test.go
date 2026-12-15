@@ -22,8 +22,8 @@ func TestRealS3(t *testing.T) {
 	if bucket == "" {
 		t.Skip("KEVASO_S3_TEST_BUCKET is not set")
 	}
-	r, err := ReplicatedFrom(map[string]string{ParamBucket: bucket, ParamRegion: os.Getenv("KEVASO_S3_TEST_REGION")},
-		map[string][]byte{"access-key": []byte(os.Getenv("ACCESS_KEY")), "secret-key": []byte(os.Getenv("SECRET_KEY"))})
+	r, err := ReplicatedFrom(classJSON(map[string]any{"bucket": bucket, "region": os.Getenv("KEVASO_S3_TEST_REGION"),
+		"accessKey": os.Getenv("ACCESS_KEY"), "secretKey": os.Getenv("SECRET_KEY")}, map[string]any{"replicated": map[string]any{}}))
 	if err != nil {
 		t.Fatal(err)
 	}

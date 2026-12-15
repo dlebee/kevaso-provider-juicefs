@@ -2,6 +2,7 @@ package juicefs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -18,11 +19,27 @@ import (
 
 const testMeta = "postgres://juicefs@10.63.0.1:5432/juicefs"
 
-// testParams and testSecrets are a StorageClass's: one file system, its secret's three keys.
-var (
-	testParams  = map[string]string{ParamMetadataURL: testMeta, ParamBucket: "https://s3.example.com/acme-volumes"}
-	testSecrets = map[string][]byte{"access-key": []byte("s3cr3t-access\n"), "secret-key": []byte("s3cr3t-secret"), "meta-password": []byte("s3cr3t-meta")}
-)
+// testParams is a StorageClass's parameters as the driver gets them (core resolved its
+// secretRefs): one file system, its bucket's key pair and the database's password.
+var testParams = pgClass(testMeta, "https://s3.example.com/acme-volumes", nil)
+
+// classJSON is a StorageClass's parameters, as JSON.
+func classJSON(data, metadata map[string]any) json.RawMessage {
+	b, err := json.Marshal(map[string]any{"data": data, "metadata": metadata})
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// pgClass is a postgres class's parameters, its secrets in place; extra adds to data.
+func pgClass(url, bucket string, extra map[string]any) json.RawMessage {
+	data := map[string]any{"bucket": bucket, "accessKey": "s3cr3t-access\n", "secretKey": "s3cr3t-secret"}
+	for k, v := range extra {
+		data[k] = v
+	}
+	return classJSON(data, map[string]any{"postgres": map[string]any{"url": url, "password": "s3cr3t-meta"}})
+}
 
 func testConfig(t *testing.T) Config {
 	return Config{StateDir: t.TempDir(), VolumesDir: t.TempDir()}
@@ -31,7 +48,7 @@ func testConfig(t *testing.T) Config {
 // testKey is the test file system's key: its root is StateDir/mnt/KEY.
 func testKey(t *testing.T) string {
 	t.Helper()
-	p, err := ParamsFrom(testParams, testSecrets)
+	p, err := ParamsFrom(testParams)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,11 +56,11 @@ func testKey(t *testing.T) string {
 }
 
 func vol(id string, size int64) ksi.Volume {
-	return ksi.Volume{Class: Driver, ID: id, SizeBytes: size, Parameters: testParams, Secrets: testSecrets}
+	return ksi.Volume{Class: Driver, ID: id, SizeBytes: size, Parameters: testParams}
 }
 
 func ref(handle string) ksi.VolumeRef {
-	return ksi.VolumeRef{Class: Driver, Handle: handle, Parameters: testParams, Secrets: testSecrets}
+	return ksi.VolumeRef{Class: Driver, Handle: handle, Parameters: testParams}
 }
 
 // Both sides keep KSI's promises over the wire (the suite core's own drivers run).
@@ -56,7 +73,6 @@ func TestConformance(t *testing.T) {
 		Controller: New(cfg, run),
 		Node:       NewNode(cfg, run),
 		Parameters: testParams,
-		Secrets:    testSecrets,
 		MountDir:   cfg.VolumesDir,
 		Region:     "ca-central",
 		Classes:    []string{Driver}, // juicefs-replicated has its own parameters: replicated_test.go
@@ -66,8 +82,8 @@ func TestConformance(t *testing.T) {
 func TestClasses(t *testing.T) {
 	cs, _ := New(testConfig(t), newFakeRunner()).StorageClasses(context.Background())
 	ns, _ := NewNode(testConfig(t), newFakeRunner()).MountClasses(context.Background())
-	if len(cs) != 2 || cs[0].Name != Driver || cs[1].Name != ReplicatedDriver || !slices.Equal(cs, ns) {
-		t.Fatalf("two drivers, juicefs and juicefs-replicated, on both sides: %+v %+v", cs, ns)
+	if len(cs) != 1 || cs[0].Name != Driver || !slices.Equal(cs, ns) {
+		t.Fatalf("one driver, juicefs, on both sides: %+v %+v", cs, ns)
 	}
 	for _, c := range cs {
 		if c.Topology != ksi.TopologyGlobal || !c.Mounted() || c.OwnHostsOnly {
@@ -92,35 +108,42 @@ func TestConfigFrom(t *testing.T) {
 }
 
 func TestParamsFrom(t *testing.T) {
+	pg := func(pg string) string {
+		return `{"data": {"bucket": "b"}, "metadata": {"postgres": ` + pg + `}}`
+	}
 	for _, tc := range []struct {
 		name   string
-		params map[string]string
+		params string
 		want   string
 	}{
-		{"fine", testParams, ""},
-		{"no metadata", map[string]string{ParamBucket: "b"}, "no parameter metadataURL"},
-		{"a password in the metadata URL", map[string]string{ParamMetadataURL: "postgres://juicefs:hunter2@db:5432/jfs", ParamBucket: "b"}, "holds a password"},
-		{"a redis password too", map[string]string{ParamMetadataURL: "redis://:hunter2@db:6379/1", ParamBucket: "b"}, "holds a password"},
-		{"a port is no password", map[string]string{ParamMetadataURL: "redis://db:6379/1", ParamBucket: "b"}, ""},
-		{"no bucket", map[string]string{ParamMetadataURL: testMeta}, "no parameter bucket"},
-		{"a cache size", map[string]string{ParamMetadataURL: testMeta, ParamBucket: "b", ParamCacheSizeMiB: "1024"}, ""},
-		{"a bad cache size", map[string]string{ParamMetadataURL: testMeta, ParamBucket: "b", ParamCacheSizeMiB: "1G"}, "cacheSizeMiB"},
-		{"a typo", map[string]string{ParamMetadataURL: testMeta, ParamBucket: "b", "metadataUrl": "x"}, "unknown"},
+		{"fine", string(testParams), ""},
+		{"no metadata", `{"data": {"bucket": "b"}}`, "exactly one of postgres"},
+		{"both", `{"data": {"bucket": "b"}, "metadata": {"postgres": {"url": "postgres://db/j"}, "replicated": {}}}`, "exactly one of postgres"},
+		{"no url", pg(`{}`), "no parameter metadata.postgres.url"},
+		{"not postgres", pg(`{"url": "redis://db:6379/1"}`), "want postgres://"},
+		{"a password in the url", pg(`{"url": "postgres://juicefs:hunter2@db:5432/jfs"}`), "holds a password"},
+		{"a port is no password", pg(`{"url": "postgres://juicefs@db:5432/jfs"}`), ""},
+		{"no bucket", `{"data": {}, "metadata": {"postgres": {"url": "postgres://db/j"}}}`, "no parameter data.bucket"},
+		{"a cache size", `{"data": {"bucket": "b", "cacheSizeMiB": 1024}, "metadata": {"postgres": {"url": "postgres://db/j"}}}`, ""},
+		{"a bad cache size", `{"data": {"bucket": "b", "cacheSizeMiB": "1G"}, "metadata": {"postgres": {"url": "postgres://db/j"}}}`, "cacheSizeMiB"},
+		{"a typo", `{"data": {"bucket": "b", "bukket": "x"}, "metadata": {"postgres": {"url": "postgres://db/j"}}}`, "unknown field"},
+		{"the old flat form", `{"metadataURL": "postgres://db/j", "bucket": "b"}`, "unknown field"},
+		{"a replicated class", `{"data": {"bucket": "b"}, "metadata": {"replicated": {}}}`, "replicated, not a database"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := ParamsFrom(tc.params, nil)
+			_, err := ParamsFrom(json.RawMessage(tc.params))
 			if (tc.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.want)) {
 				t.Fatalf("got %v, want %q", err, tc.want)
 			}
 		})
 	}
-	p, err := ParamsFrom(map[string]string{ParamMetadataURL: testMeta, ParamBucket: "b", ParamCacheSizeMiB: "512"}, map[string][]byte{"meta-password": []byte("pw\n"), "other": []byte("x")})
-	if err != nil || p.Name != "kevaso" || p.Storage != "s3" || p.CacheSizeMiB != 512 || !slices.Equal(p.Env, []string{"META_PASSWORD=pw"}) {
+	p, err := ParamsFrom(json.RawMessage(`{"data": {"bucket": "b", "cacheSizeMiB": 512, "region": "ca-east"}, "metadata": {"postgres": {"url": "` + testMeta + `", "password": "pw\n"}}}`))
+	if err != nil || p.Name != "kevaso" || p.Storage != "s3" || p.CacheSizeMiB != 512 || !slices.Equal(p.Env, []string{"META_PASSWORD=pw", "AWS_REGION=ca-east"}) {
 		t.Fatalf("defaults and the secret: %+v %v", p, err)
 	}
 	// The key is the file system's identity: its metadata and its name, nothing else.
-	q, _ := ParamsFrom(map[string]string{ParamMetadataURL: testMeta, ParamBucket: "other"}, nil)
-	r, _ := ParamsFrom(map[string]string{ParamMetadataURL: testMeta, ParamBucket: "b", ParamFileSystem: "other"}, nil)
+	q, _ := ParamsFrom(pgClass(testMeta, "other", nil))
+	r, _ := ParamsFrom(json.RawMessage(`{"data": {"bucket": "b"}, "metadata": {"postgres": {"url": "` + testMeta + `", "fileSystem": "other"}}}`))
 	if p.Key() != q.Key() || p.Key() == r.Key() || len(p.Key()) != 12 {
 		t.Fatalf("keys %s %s %s", p.Key(), q.Key(), r.Key())
 	}
@@ -256,7 +279,7 @@ func TestTwoFileSystems(t *testing.T) {
 	cfg := testConfig(t)
 	run := newFakeRunner()
 	p := New(cfg, run)
-	other := map[string]string{ParamMetadataURL: "redis://10.63.0.2:6379/1", ParamBucket: "https://r2.example.com/b"}
+	other := pgClass("postgres://juicefs@10.63.0.2:5432/other", "https://r2.example.com/b", nil)
 	if _, err := p.EnsureVolume(ctx, vol("u1/home", 1<<30)); err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +294,7 @@ func TestTwoFileSystems(t *testing.T) {
 	if err := p.DeleteVolume(ctx, ref("volumes/u1/home")); err != nil {
 		t.Fatal(err)
 	}
-	o, _ := ParamsFrom(other, nil)
+	o, _ := ParamsFrom(other)
 	if _, err := os.Stat(filepath.Join(cfg.StateDir, "mnt", o.Key(), "volumes/u1/home")); err != nil {
 		t.Fatalf("deleting from one file system deleted from the other: %v", err)
 	}
@@ -325,7 +348,7 @@ func TestControllerErrors(t *testing.T) {
 		t.Fatalf("delete a foreign handle: %v", err)
 	}
 	bad := vol("u/x", 1<<30)
-	bad.Parameters = map[string]string{ParamMetadataURL: "postgres://juicefs:hunter2@db/jfs", ParamBucket: "b"}
+	bad.Parameters = pgClass("postgres://juicefs:hunter2@db/jfs", "b", nil)
 	if _, err := p.EnsureVolume(ctx, bad); err == nil || !strings.Contains(err.Error(), "password") || len(run.calls) != 0 {
 		t.Fatalf("a password in the metadata URL: %v (%v)", err, run.calls)
 	}
@@ -345,8 +368,8 @@ func TestNodeMounts(t *testing.T) {
 	run.formatted[testMeta] = true
 	n := NewNode(cfg, run)
 	path := filepath.Join(cfg.VolumesDir, "u1", "home")
-	params := map[string]string{ParamMetadataURL: testMeta, ParamBucket: "b", ParamCacheSizeMiB: "2048"}
-	m := ksi.NodeMount{Class: Driver, Handle: "volumes/u1/home", ID: "u1/home", Path: path, Parameters: params, Secrets: testSecrets}
+	params := pgClass(testMeta, "b", map[string]any{"cacheSizeMiB": 2048})
+	m := ksi.NodeMount{Class: Driver, Handle: "volumes/u1/home", ID: "u1/home", Path: path, Parameters: params}
 	for i := 0; i < 2; i++ {
 		if err := n.MountVolume(ctx, m); err != nil {
 			t.Fatal(err)

@@ -22,7 +22,7 @@ import (
 	"kevaso.com/core/sdk/ksi"
 )
 
-// The node side of the replicated driver: a keeper per mounted volume (keeper.go). MountVolume
+// The node side of replicated metadata: a keeper per mounted volume (keeper.go). MountVolume
 // starts one and waits until the volume is mounted (taking over a dead host's lease takes
 // LeaseTTL); UnmountVolume unmounts it and waits for its keeper to finish.
 
@@ -48,7 +48,7 @@ func (n *Node) mountReplicated(ctx context.Context, m ksi.NodeMount) error {
 	if err != nil {
 		return err
 	}
-	if _, err := ReplicatedFrom(m.Parameters, m.Secrets); err != nil {
+	if _, err := ReplicatedFrom(m.Parameters); err != nil {
 		return err
 	}
 	name := VolumeName(id)
@@ -80,7 +80,7 @@ func (n *Node) mountReplicated(ctx context.Context, m ksi.NodeMount) error {
 	if err != nil {
 		return err
 	}
-	spec := KeepSpec{ID: id, Path: dir, Parameters: m.Parameters, Secrets: m.Secrets, Holder: holder, Dir: vdir,
+	spec := KeepSpec{ID: id, Path: dir, Parameters: m.Parameters, Holder: holder, Dir: vdir,
 		JuiceFS: n.JuiceFSBinary, Litestream: n.LitestreamBinary}
 	if spec.JuiceFS == "" {
 		spec.JuiceFS = DefaultBinary
@@ -246,7 +246,7 @@ func KeepMain() int {
 	}
 	defer func() { _ = lock.Close() }()
 	_ = os.WriteFile(filepath.Join(spec.Dir, "keeper.pid"), []byte(strconv.Itoa(os.Getpid())), 0o600)
-	r, err := ReplicatedFrom(spec.Parameters, spec.Secrets)
+	r, err := ReplicatedFrom(spec.Parameters)
 	if err != nil {
 		_, _ = fmt.Fprintf(answer, "%v", err)
 		return 1
