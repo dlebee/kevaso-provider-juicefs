@@ -198,8 +198,10 @@ func SpawnKeeper(ctx context.Context, spec KeepSpec) error {
 	go func() { _ = c.Wait() }()
 	answer := make(chan string, 1)
 	go func() {
-		b, _ := io.ReadAll(rd)
-		answer <- strings.TrimSpace(string(b))
+		// One line: the keeper's children (Litestream, juicefs) outlive the answer, so the pipe may
+		// never reach its end.
+		b, _ := bufio.NewReader(io.LimitReader(rd, 64<<10)).ReadString('\n')
+		answer <- strings.TrimSpace(b)
 	}()
 	select {
 	case a := <-answer:
@@ -219,13 +221,19 @@ func SpawnKeeper(ctx context.Context, spec KeepSpec) error {
 	}
 }
 
+// keeperAnswer is the keeper's answer pipe (fd 3), closed on exec: its children must not hold it.
+func keeperAnswer() *os.File {
+	syscall.CloseOnExec(3)
+	return os.NewFile(3, "answer")
+}
+
 // KeepMain is the keep command: a keeper for the volume its standard input names (KeepSpec),
 // answering on fd 3 "ok", "held HOST" or the error. Its exit code: 0 unmounted, 3 fenced, 1 not
 // mounted.
 func KeepMain() int {
 	runtime.LockOSThread() // the parent-death signal follows the thread that started the children
 	lg := log.New(os.Stderr, "", log.LstdFlags|log.Lmicroseconds)
-	answer := os.NewFile(3, "answer")
+	answer := keeperAnswer()
 	var spec KeepSpec
 	if err := json.NewDecoder(bufio.NewReader(os.Stdin)).Decode(&spec); err != nil {
 		_, _ = fmt.Fprintf(answer, "keeper: reading its spec: %v", err)
@@ -261,11 +269,11 @@ func KeepMain() int {
 		var held ErrLeaseHeld
 		switch {
 		case err == nil:
-			_, _ = fmt.Fprint(answer, "ok")
+			_, _ = fmt.Fprint(answer, "ok\n")
 		case errors.As(err, &held):
-			_, _ = fmt.Fprintf(answer, "held %s", held.Holder)
+			_, _ = fmt.Fprintf(answer, "held %s\n", held.Holder)
 		default:
-			_, _ = fmt.Fprintf(answer, "%v", err)
+			_, _ = fmt.Fprintf(answer, "%s\n", strings.ReplaceAll(err.Error(), "\n", " | "))
 		}
 		_ = answer.Close()
 	})
