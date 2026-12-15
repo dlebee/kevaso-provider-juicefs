@@ -521,6 +521,9 @@ func TestKeeperNewVolume(t *testing.T) {
 	if holderOf(s.body(leaseKey(name))) != released {
 		t.Fatalf("lease after the unmount %q", s.body(leaseKey(name)))
 	}
+	if _, err := os.Stat(filepath.Dir(b.k.db())); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the host's metadata copy left after the unmount: %v", err)
+	}
 }
 
 // A volume with a replica is restored (never a host's own old copy), checked, and its capacity

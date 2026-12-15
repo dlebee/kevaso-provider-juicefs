@@ -334,6 +334,8 @@ func (k *Keeper) keep(lost chan error, release func()) error {
 				<-k.ls.Done()
 			}
 			release()
+			// The host's copy is never used again (the next mount restores from the bucket).
+			_ = os.RemoveAll(filepath.Dir(k.db()))
 			k.logf("volume %s: unmounted, replica up to date, lease given back", k.Spec.ID)
 			return nil
 		case <-k.ls.Done():

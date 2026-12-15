@@ -1,4 +1,4 @@
-# The JuiceFS Provider, and an example StorageClass (one JuiceFS file system).
+# The JuiceFS Provider, and an example StorageClass of each driver.
 # `make provider.yaml BASE_URL=http://HOST:PORT` writes bin/provider.yaml with the sources' URLs
 # under that base and the sha256s of the binaries `make build` made.
 apiVersion: kevaso/v1
@@ -6,11 +6,12 @@ kind: Provider
 metadata:
   name: juicefs
 spec:
-  version: 0.2.0
+  version: 0.3.0
   drivers: [ksi]
   # config (all optional): stateDir (the controller side's, default /var/lib/kevaso-provider-juicefs),
-  # volumesDir (the node side mounts only below it, default /var/lib/kevaso/volumes) and
-  # juicefsBinary (default juicefs, on PATH).
+  # volumesDir (the node side mounts only below it, default /var/lib/kevaso/volumes),
+  # juicefsBinary (default juicefs, on PATH) and litestreamBinary (juicefs-replicated's, default
+  # litestream, on PATH).
   nodeSide:
     runtime: process   # a hardened systemd unit (openshell: an OpenShell sandbox, refused for now)
     # Its mounts must be the host's: kevasod, the container runtimes and virtiofsd use them.
@@ -51,3 +52,21 @@ spec:
     cacheSizeMiB: "10240"
   secretRef:
     name: juicefs   # a Secret in kevaso-system with the keys access-key, secret-key and meta-password (each optional)
+---
+# juicefs-replicated: no metadata server. Each volume's metadata is SQLite on the host that mounts it,
+# replicated to the bucket every second by Litestream; a host's crash loses about its last second of
+# writes (README). The bucket must support S3 conditional writes (the controller side checks).
+apiVersion: kevaso/v1
+kind: StorageClass
+metadata:
+  name: replicated
+spec:
+  provider: juicefs
+  driver: juicefs-replicated
+  allowVolumeExpansion: true
+  parameters:
+    bucket: https://objects.example.com/kevaso-volumes   # path-style: https://ENDPOINT/BUCKET
+    region: us-east-1    # the bucket's signing region (the default)
+    trashDays: "1"       # the default; never 0
+  secretRef:
+    name: juicefs-replicated   # a Secret in kevaso-system with the keys access-key and secret-key

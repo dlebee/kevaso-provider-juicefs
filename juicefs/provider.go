@@ -37,7 +37,7 @@ import (
 )
 
 // Version of this provider.
-var Version = "0.2.0"
+var Version = "0.3.0"
 
 // Name is the provider's name.
 const Name = "juicefs"
