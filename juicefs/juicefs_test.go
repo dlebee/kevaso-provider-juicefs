@@ -59,14 +59,20 @@ func TestConformance(t *testing.T) {
 		Secrets:    testSecrets,
 		MountDir:   cfg.VolumesDir,
 		Region:     "ca-central",
+		Classes:    []string{Driver}, // juicefs-replicated has its own parameters: replicated_test.go
 	})
 }
 
 func TestClasses(t *testing.T) {
 	cs, _ := New(testConfig(t), newFakeRunner()).StorageClasses(context.Background())
 	ns, _ := NewNode(testConfig(t), newFakeRunner()).MountClasses(context.Background())
-	if len(cs) != 1 || cs[0].Name != Driver || cs[0].Topology != ksi.TopologyGlobal || !cs[0].Mounted() || cs[0].OwnHostsOnly || !slices.Equal(cs, ns) {
-		t.Fatalf("one juicefs driver, global, mounted by the node side, on any host, on both sides: %+v %+v", cs, ns)
+	if len(cs) != 2 || cs[0].Name != Driver || cs[1].Name != ReplicatedDriver || !slices.Equal(cs, ns) {
+		t.Fatalf("two drivers, juicefs and juicefs-replicated, on both sides: %+v %+v", cs, ns)
+	}
+	for _, c := range cs {
+		if c.Topology != ksi.TopologyGlobal || !c.Mounted() || c.OwnHostsOnly {
+			t.Fatalf("%s: global, mounted by the node side, on any host: %+v", c.Name, c)
+		}
 	}
 }
 

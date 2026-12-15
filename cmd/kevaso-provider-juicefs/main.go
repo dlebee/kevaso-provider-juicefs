@@ -26,6 +26,10 @@ func main() {
 		fmt.Println(juicefs.Version)
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == "keep" {
+		// A replicated volume's keeper, started by the node side (juicefs.SpawnKeeper).
+		os.Exit(juicefs.KeepMain())
+	}
 	provider.Main(juicefs.Name, juicefs.Version, sides())
 }
 

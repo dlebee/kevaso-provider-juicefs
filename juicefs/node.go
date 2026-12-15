@@ -21,6 +21,12 @@ type Node struct {
 	// CallTimeout bounds each juicefs command (default DefaultCallTimeout), as on the controller side.
 	CallTimeout time.Duration
 	Log         func(string, ...any)
+	// Keep starts a replicated volume's keeper and waits until it is mounted (default
+	// SpawnKeeper); Unmount unmounts a dead mount (default umount(2)); KeeperWait is how long
+	// UnmountVolume waits for a keeper to finish (default 30 s). Tests replace them.
+	Keep       func(ctx context.Context, spec KeepSpec) error
+	Unmount    func(dir string, detach bool) error
+	KeeperWait time.Duration
 }
 
 // NewNode returns the node side.
@@ -57,6 +63,9 @@ func (n *Node) checkPath(p string) (string, error) {
 
 // MountVolume implements ksi.Node.
 func (n *Node) MountVolume(ctx context.Context, m ksi.NodeMount) error {
+	if m.Class == ReplicatedDriver {
+		return n.mountReplicated(ctx, m)
+	}
 	if err := driverOf(m.Class); err != nil {
 		return err
 	}
@@ -99,16 +108,21 @@ func (n *Node) UnmountVolume(ctx context.Context, m ksi.NodeMount) error {
 	if err != nil {
 		return err
 	}
-	if mounted, err := n.Run.Mounted(dir); err != nil || !mounted {
-		return err
-	}
 	ctx, cancel := bound(ctx, n.CallTimeout)
 	defer cancel()
-	if err := n.Run.Umount(ctx, dir); err != nil {
-		return timedOut(ctx, "juicefs umount", err)
+	mounted, err := n.Run.Mounted(dir)
+	if err != nil {
+		return err
 	}
-	n.logf("unmounted %s", dir)
-	return nil
+	if mounted {
+		if err := n.Run.Umount(ctx, dir); err != nil {
+			return timedOut(ctx, "juicefs umount", err)
+		}
+		n.logf("unmounted %s", dir)
+	}
+	// A replicated volume's keeper ships the last changes and gives the lease back: done once
+	// it has, so the next host takes the lease at once.
+	return n.waitKeeper(ctx, dir)
 }
 
 var _ ksi.Node = (*Node)(nil)

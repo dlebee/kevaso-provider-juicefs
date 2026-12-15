@@ -55,13 +55,17 @@ type Config struct {
 	VolumesDir string
 	// JuiceFSBinary is the juicefs command (default "juicefs", on PATH).
 	JuiceFSBinary string
+	// LitestreamBinary is the litestream command, for the replicated driver's node side (default
+	// "litestream", on PATH; 0.5 or later).
+	LitestreamBinary string
 }
 
 // The Provider's spec.config keys.
 const (
-	ConfigStateDir      = "stateDir"
-	ConfigVolumesDir    = "volumesDir"
-	ConfigJuiceFSBinary = "juicefsBinary"
+	ConfigStateDir         = "stateDir"
+	ConfigVolumesDir       = "volumesDir"
+	ConfigJuiceFSBinary    = "juicefsBinary"
+	ConfigLitestreamBinary = "litestreamBinary"
 )
 
 // Defaults.
@@ -84,8 +88,10 @@ func ConfigFrom(c provider.Config) (Config, error) {
 			out.VolumesDir = v
 		case ConfigJuiceFSBinary:
 			out.JuiceFSBinary = v
+		case ConfigLitestreamBinary:
+			out.LitestreamBinary = v
 		default:
-			return Config{}, fmt.Errorf("config %q: unknown (%s, %s or %s)", k, ConfigStateDir, ConfigVolumesDir, ConfigJuiceFSBinary)
+			return Config{}, fmt.Errorf("config %q: unknown (%s, %s, %s or %s)", k, ConfigStateDir, ConfigVolumesDir, ConfigJuiceFSBinary, ConfigLitestreamBinary)
 		}
 	}
 	for k, v := range map[string]string{ConfigStateDir: out.StateDir, ConfigVolumesDir: out.VolumesDir} {
@@ -185,16 +191,17 @@ func beforeHost(u string) string {
 	return ""
 }
 
-// classes is what both sides' GetInfo says: the one driver, global, mounted by the node side.
+// classes is what both sides' GetInfo says: the two drivers, global, mounted by the node side.
 func classes() []ksi.Class {
 	return []ksi.Class{{Name: Driver, Description: "JuiceFS volumes: they follow the silo to any host running the node side",
-		Topology: ksi.TopologyGlobal, Reach: ksi.ReachMount}}
+		Topology: ksi.TopologyGlobal, Reach: ksi.ReachMount}, replicatedClass}
 }
 
-// driverOf refuses a call for another driver.
+// driverOf refuses a call for another driver than juicefs (the replicated driver's calls are
+// routed before it).
 func driverOf(class string) error {
 	if class != Driver {
-		return fmt.Errorf("storage driver %q: this provider serves %s: %w", class, Driver, driver.ErrUnsupported)
+		return fmt.Errorf("storage driver %q: this provider serves %s and %s: %w", class, Driver, ReplicatedDriver, driver.ErrUnsupported)
 	}
 	return nil
 }
@@ -290,6 +297,12 @@ type Provider struct {
 	// (default DefaultGCTimeout). See gc.go.
 	GCDelay, GCAgain, GCTimeout time.Duration
 	Log                         func(string, ...any)
+	// Stores is the replicated driver's bucket client for a StorageClass (default: S3). LeaseTTL,
+	// Now and Sleep are a delete's lease wait (defaults: LeaseTTL, the clock); tests replace them.
+	Stores   func(Replicated) Store
+	LeaseTTL time.Duration
+	Now      func() time.Time
+	Sleep    func(context.Context, time.Duration) error
 
 	mu sync.Mutex // the maps below only: never held across a command
 	// fsMu: one root mount at a time per file system (status, format, mount in order), so a slow
@@ -300,6 +313,7 @@ type Provider struct {
 	delErr   map[string]error
 	gc       map[string]*gcState // file system's key → its gc after deletes
 	gcRuns   sync.WaitGroup      // the gc goroutines (tests wait on it)
+	rep      replicatedState
 }
 
 // New returns the controller side.
@@ -414,6 +428,9 @@ func (p *Provider) mountRoot(ctx context.Context, fs Params, format bool) (strin
 
 // EnsureVolume implements ksi.Controller: the volume's folder, made once.
 func (p *Provider) EnsureVolume(ctx context.Context, v ksi.Volume) (ksi.VolumeStatus, error) {
+	if v.Class == ReplicatedDriver {
+		return p.ensureReplicated(ctx, v)
+	}
 	h, err := HandleFor(v.ID)
 	if err != nil {
 		return ksi.VolumeStatus{}, err
@@ -479,6 +496,9 @@ func (p *Provider) DetachVolume(context.Context, ksi.Attachment) error {
 // system that was never formatted stays so (no volume: NotFound), and no folder is made. A folder
 // being deleted answers InProgress, never found.
 func (p *Provider) GetVolume(ctx context.Context, ref ksi.VolumeRef) (ksi.VolumeStatus, error) {
+	if ref.Class == ReplicatedDriver {
+		return p.getReplicated(ctx, ref)
+	}
 	if err := checkHandle(ref.Handle); err != nil {
 		return ksi.VolumeStatus{}, err
 	}
@@ -519,6 +539,9 @@ func (p *Provider) GetVolume(ctx context.Context, ref ksi.VolumeRef) (ksi.Volume
 // formatted, or a folder that isn't there: NotFound). NodeExpansion is false: the file system is
 // JuiceFS's, not one Kevaso formatted.
 func (p *Provider) ExpandVolume(ctx context.Context, ref ksi.VolumeRef, sizeBytes int64) (ksi.ExpandStatus, error) {
+	if ref.Class == ReplicatedDriver {
+		return p.expandReplicated(ctx, ref, sizeBytes)
+	}
 	if _, err := p.GetVolume(ctx, ref); err != nil { // checks the handle, class, file system, folder
 		return ksi.ExpandStatus{}, err
 	}
@@ -545,6 +568,9 @@ func (p *Provider) ExpandVolume(ctx context.Context, ref ksi.VolumeRef, sizeByte
 // DeleteVolume implements ksi.Controller: removes the volume's folder, in the background (a big
 // one takes a while), answering ErrInProgress until it's gone.
 func (p *Provider) DeleteVolume(ctx context.Context, ref ksi.VolumeRef) error {
+	if ref.Class == ReplicatedDriver {
+		return p.deleteReplicated(ctx, ref)
+	}
 	if err := checkHandle(ref.Handle); err != nil {
 		return err
 	}
