@@ -89,6 +89,12 @@ func (k *Keeper) meta() string   { return "sqlite3://" + k.db() }
 func (k *Keeper) lsConf() string { return filepath.Join(k.Spec.Dir, "litestream.yml") }
 func (k *Keeper) env() []string  { return append(k.r.Env(), "AWS_REGION="+k.r.Region) }
 
+// mountEnv is juicefs mount's: JFS_SUPERVISOR set, so the foreground mount serves the volume
+// itself. Without it juicefs 1.4 forks a child that serves the mount and outlives a SIGKILL of
+// its parent: the fence (and the parent-death signal) would kill the parent and leave the
+// mount, a writer, running (seen on the dev setup).
+func (k *Keeper) mountEnv() []string { return append(k.env(), "JFS_SUPERVISOR=1") }
+
 // LitestreamConfig is Litestream's configuration for a volume: its metadata replicated to
 // kevaso/NAME/litestream every SyncInterval. The key pair is read from Litestream's environment
 // (it expands ${…}), never written in the file.
@@ -238,7 +244,7 @@ func (k *Keeper) prepare(ctx context.Context, rec Record) error {
 		return err
 	}
 	cache := filepath.Join(DefaultCacheDir, k.name)
-	if k.jfs, err = k.Procs.Start(k.Spec.JuiceFS, ReplicatedMountArgs(k.r, k.meta(), k.Spec.Path, cache), k.env(), k.Out); err != nil {
+	if k.jfs, err = k.Procs.Start(k.Spec.JuiceFS, ReplicatedMountArgs(k.r, k.meta(), k.Spec.Path, cache), k.mountEnv(), k.Out); err != nil {
 		return err
 	}
 	wait := k.MountWait
@@ -297,12 +303,11 @@ func (k *Keeper) stopChildren() {
 
 // keep runs while the volume is mounted.
 func (k *Keeper) keep(lost chan error, release func()) error {
-	poll := k.Poll
-	if poll <= 0 {
-		poll = recordPoll
-	}
-	tick := time.NewTicker(poll)
-	defer tick.Stop()
+	// A bigger size is applied on the side: a read of the record can hang as long as the bucket
+	// doesn't answer, and nothing may hold up the fence (seen in a partition on OVHcloud).
+	growing := make(chan struct{})
+	defer close(growing)
+	go k.growLoop(growing)
 	stop := k.Stop
 	for {
 		select {
@@ -346,6 +351,22 @@ func (k *Keeper) keep(lost chan error, release func()) error {
 				continue
 			}
 			stop = nil
+		}
+	}
+}
+
+// growLoop applies a bigger size from the record every Poll, until stop is closed.
+func (k *Keeper) growLoop(stop chan struct{}) {
+	poll := k.Poll
+	if poll <= 0 {
+		poll = recordPoll
+	}
+	tick := time.NewTicker(poll)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			return
 		case <-tick.C:
 			k.grow()
 		}

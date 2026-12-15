@@ -20,15 +20,21 @@ type fakeStore struct {
 	fail    map[string]error
 	noCond  bool
 	calls   map[string]int
-	lostAck bool // the next put is written but answers an error (its answer lost)
+	lostAck bool            // the next put is written but answers an error (its answer lost)
+	hang    map[string]bool // a get of this key waits for its context to end (a bucket not answering)
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{objs: map[string][]byte{}, etags: map[string]string{}, fail: map[string]error{}, calls: map[string]int{}}
 }
 
-func (f *fakeStore) Get(_ context.Context, key string) ([]byte, string, error) {
+func (f *fakeStore) Get(ctx context.Context, key string) ([]byte, string, error) {
 	f.mu.Lock()
+	if f.hang[key] {
+		f.mu.Unlock()
+		<-ctx.Done()
+		return nil, "", ctx.Err()
+	}
 	defer f.mu.Unlock()
 	f.calls["get"]++
 	if err := f.fail["get"]; err != nil {
@@ -115,6 +121,15 @@ func (f *fakeStore) set(key, body string) {
 func (f *fakeStore) keys(prefix string) []string {
 	k, _ := f.List(context.Background(), prefix, 0)
 	return k
+}
+
+func (f *fakeStore) setHang(key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.hang == nil {
+		f.hang = map[string]bool{}
+	}
+	f.hang[key] = true
 }
 
 func (f *fakeStore) setFail(call string, err error) {

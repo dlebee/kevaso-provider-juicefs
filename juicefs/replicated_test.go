@@ -477,6 +477,13 @@ func TestKeeperNewVolume(t *testing.T) {
 	if !slices.Contains(jfs.args, "--heartbeat") || !slices.Contains(jfs.args, "60s") || !slices.Contains(jfs.args, "--backup-meta") {
 		t.Fatalf("mount %v", jfs.args)
 	}
+	// One process serves the mount: the fence's kill (and the parent-death signal) reaches it.
+	b.procs.mu.Lock()
+	mountEnv := b.procs.envs[len(b.procs.envs)-1]
+	b.procs.mu.Unlock()
+	if !slices.Contains(mountEnv, "JFS_SUPERVISOR=1") {
+		t.Fatalf("mount env %v", mountEnv)
+	}
 	conf, _ := os.ReadFile(b.k.lsConf())
 	for _, want := range []string{"path: kevaso/" + name + "/litestream", "sync-interval: 1s", "${SECRET_KEY}", "bucket: kevaso-volumes", "endpoint: https://s3.us-east-va.example.com"} {
 		if !strings.Contains(string(conf), want) {
@@ -608,5 +615,30 @@ func TestKeeperFence(t *testing.T) {
 	ready, _ = b.start()
 	if !errors.Is(ready, driver.ErrNotFound) {
 		t.Fatalf("no record: %v", ready)
+	}
+}
+
+// The fence never waits behind anything: here a read of the volume's record hangs (the bucket
+// not answering, as in a partition) while the lease is taken over.
+func TestKeeperFenceNotHeldUp(t *testing.T) {
+	s := newFakeStore()
+	ensured(t, s, 1)
+	b := newKeeperBed(t, s)
+	b.k.Poll = time.Millisecond
+	ready, done := b.start()
+	if ready != nil {
+		t.Fatal(ready)
+	}
+	name := VolumeName("u1/data")
+	s.setHang(recordKey(name))
+	time.Sleep(20 * time.Millisecond) // the size poll is waiting on the record now
+	s.set(leaseKey(name), "w2 1")
+	select {
+	case err := <-done:
+		if !errors.Is(err, errLeaseLost) {
+			t.Fatalf("fenced: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("not fenced within 5 s: held up by the hanging read")
 	}
 }

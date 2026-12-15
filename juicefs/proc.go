@@ -23,8 +23,16 @@ type execProc struct {
 	done chan struct{}
 }
 
-func (p *execProc) Done() <-chan struct{}    { return p.done }
-func (p *execProc) Signal(s os.Signal) error { return p.cmd.Process.Signal(s) }
+func (p *execProc) Done() <-chan struct{} { return p.done }
+
+// Signal signals the child's process group (on Linux; elsewhere the child).
+func (p *execProc) Signal(s os.Signal) error {
+	sig, ok := s.(syscall.Signal)
+	if !ok {
+		return p.cmd.Process.Signal(s)
+	}
+	return signalGroup(p.cmd.Process.Pid, sig)
+}
 
 // Start implements Procs.
 func (ExecProcs) Start(bin string, args, env []string, log io.Writer) (Proc, error) {

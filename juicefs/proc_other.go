@@ -8,3 +8,5 @@ import "syscall"
 func childAttr() *syscall.SysProcAttr { return nil }
 
 func unmountDir(dir string, _ bool) error { return syscall.Unmount(dir, 0) }
+
+func signalGroup(pid int, s syscall.Signal) error { return syscall.Kill(pid, s) }
