@@ -102,8 +102,10 @@ func (s *S3) Put(ctx context.Context, key string, body []byte, ifMatch string) (
 	}
 	o, err := s.Client.PutObject(ctx, in)
 	if err != nil {
-		// 409: a create-only write racing another (S3 answers ConditionalRequestConflict).
-		if c := httpStatus(err); c == http.StatusPreconditionFailed || c == http.StatusConflict {
+		// 409: a create-only write racing another (S3 answers ConditionalRequestConflict); 404: an
+		// If-Match write on an object that isn't there (OVHcloud answers NoSuchKey, E065).
+		switch c := httpStatus(err); {
+		case c == http.StatusPreconditionFailed, c == http.StatusConflict, c == http.StatusNotFound && ifMatch != "":
 			return "", errPrecondition
 		}
 		return "", fmt.Errorf("s3 put %s: %w", key, err)
