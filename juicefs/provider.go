@@ -5,10 +5,11 @@
 // the node side on the silo's host mounts the volume where kevasod says, holding the credentials
 // itself, and the container gets that folder. The silo never sees a credential.
 //
-// Each StorageClass naming the driver is one JuiceFS file system: its parameters say where the
-// metadata and the bucket are (Params), its secret holds their credentials. Every call carries
-// both. Each Kevaso volume is one folder in the file system, volumes/UID/NAME (the handle), which
-// the node side mounts with --subdir. Two sides, one program:
+// A StorageClass's parameters (class.go) say where the data is and where the metadata is:
+// postgres, a database (then the class is one JuiceFS file system, and each Kevaso volume one
+// folder in it, volumes/UID/NAME, the handle, which the node side mounts with --subdir), or
+// replicated, no server (each volume a file system of its own: replicated.go). Every call carries
+// the parameters, their secrets resolved by core. For postgres, two sides, one program:
 //
 //   - the controller side (Provider) formats each file system once, keeps its root mounted in its
 //     state folder, and creates and deletes the volumes' folders;
@@ -25,8 +26,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,7 +36,7 @@ import (
 )
 
 // Version of this provider.
-var Version = "0.2.0"
+var Version = "0.3.0"
 
 // Name is the provider's name.
 const Name = "juicefs"
@@ -55,13 +54,17 @@ type Config struct {
 	VolumesDir string
 	// JuiceFSBinary is the juicefs command (default "juicefs", on PATH).
 	JuiceFSBinary string
+	// LitestreamBinary is the litestream command, for replicated metadata's node side (default
+	// "litestream", on PATH; 0.5 or later).
+	LitestreamBinary string
 }
 
 // The Provider's spec.config keys.
 const (
-	ConfigStateDir      = "stateDir"
-	ConfigVolumesDir    = "volumesDir"
-	ConfigJuiceFSBinary = "juicefsBinary"
+	ConfigStateDir         = "stateDir"
+	ConfigVolumesDir       = "volumesDir"
+	ConfigJuiceFSBinary    = "juicefsBinary"
+	ConfigLitestreamBinary = "litestreamBinary"
 )
 
 // Defaults.
@@ -84,8 +87,10 @@ func ConfigFrom(c provider.Config) (Config, error) {
 			out.VolumesDir = v
 		case ConfigJuiceFSBinary:
 			out.JuiceFSBinary = v
+		case ConfigLitestreamBinary:
+			out.LitestreamBinary = v
 		default:
-			return Config{}, fmt.Errorf("config %q: unknown (%s, %s or %s)", k, ConfigStateDir, ConfigVolumesDir, ConfigJuiceFSBinary)
+			return Config{}, fmt.Errorf("config %q: unknown (%s, %s, %s or %s)", k, ConfigStateDir, ConfigVolumesDir, ConfigJuiceFSBinary, ConfigLitestreamBinary)
 		}
 	}
 	for k, v := range map[string]string{ConfigStateDir: out.StateDir, ConfigVolumesDir: out.VolumesDir} {
@@ -99,24 +104,6 @@ func ConfigFrom(c provider.Config) (Config, error) {
 // Runner is the juicefs command the config names.
 func (c Config) Runner() Exec { return Exec{Binary: c.JuiceFSBinary} }
 
-// The StorageClass's parameters.
-const (
-	ParamMetadataURL  = "metadataURL"
-	ParamBucket       = "bucket"
-	ParamStorage      = "storage"
-	ParamFileSystem   = "fileSystem"
-	ParamCacheSizeMiB = "cacheSizeMiB"
-)
-
-var params = []string{ParamMetadataURL, ParamBucket, ParamStorage, ParamFileSystem, ParamCacheSizeMiB}
-
-// The StorageClass's secret's keys, each optional, and the juicefs environment each is handed in.
-var secretEnv = []struct{ key, env string }{
-	{"access-key", "ACCESS_KEY"},
-	{"secret-key", "SECRET_KEY"},
-	{"meta-password", "META_PASSWORD"},
-}
-
 // Params is one StorageClass: one JuiceFS file system.
 type Params struct {
 	FS
@@ -128,46 +115,6 @@ type Params struct {
 func (p Params) Key() string {
 	h := sha256.Sum256([]byte(p.Metadata + "\x00" + p.Name))
 	return hex.EncodeToString(h[:6])
-}
-
-// ParamsFrom reads a call's StorageClass: its parameters (metadataURL and bucket required; storage
-// default s3; fileSystem default kevaso; cacheSizeMiB) and its secret's keys, which go only in
-// juicefs's environment. The metadata URL never holds a password: meta-password does.
-func ParamsFrom(parameters map[string]string, secrets map[string][]byte) (Params, error) {
-	for k := range parameters {
-		if !slices.Contains(params, k) {
-			return Params{}, fmt.Errorf("StorageClass parameter %q: unknown (%s)", k, strings.Join(params, ", "))
-		}
-	}
-	p := Params{FS: FS{Name: parameters[ParamFileSystem], Metadata: parameters[ParamMetadataURL], Storage: parameters[ParamStorage], Bucket: parameters[ParamBucket]}}
-	switch {
-	case p.Metadata == "":
-		return Params{}, fmt.Errorf("the StorageClass has no parameter %s (e.g. postgres://juicefs@10.63.0.1:5432/juicefs)", ParamMetadataURL)
-	case strings.Contains(beforeHost(p.Metadata), ":"):
-		return Params{}, fmt.Errorf("the StorageClass's %s holds a password: put it in its secret's key meta-password instead", ParamMetadataURL)
-	case p.Bucket == "":
-		return Params{}, fmt.Errorf("the StorageClass has no parameter %s (the object store's URL)", ParamBucket)
-	}
-	if p.Name == "" {
-		p.Name = "kevaso"
-	}
-	if p.Storage == "" {
-		p.Storage = "s3"
-	}
-	if s := parameters[ParamCacheSizeMiB]; s != "" {
-		n, err := strconv.Atoi(s)
-		if err != nil || n < 0 {
-			return Params{}, fmt.Errorf("the StorageClass's %s %q: want a whole number of MiB", ParamCacheSizeMiB, s)
-		}
-		p.CacheSizeMiB = n
-	}
-	for _, s := range secretEnv {
-		v := strings.TrimRight(string(secrets[s.key]), "\r\n")
-		if v != "" {
-			p.Env = append(p.Env, s.env+"="+v)
-		}
-	}
-	return p, nil
 }
 
 // beforeHost is a URL's user part (scheme://USER[:PASSWORD]@host…), or "".
@@ -187,7 +134,7 @@ func beforeHost(u string) string {
 
 // classes is what both sides' GetInfo says: the one driver, global, mounted by the node side.
 func classes() []ksi.Class {
-	return []ksi.Class{{Name: Driver, Description: "JuiceFS volumes: they follow the silo to any host running the node side",
+	return []ksi.Class{{Name: Driver, Description: "JuiceFS volumes: they follow the silo to any host running the node side (metadata in Postgres, or replicated to the bucket)",
 		Topology: ksi.TopologyGlobal, Reach: ksi.ReachMount}}
 }
 
@@ -290,6 +237,12 @@ type Provider struct {
 	// (default DefaultGCTimeout). See gc.go.
 	GCDelay, GCAgain, GCTimeout time.Duration
 	Log                         func(string, ...any)
+	// Stores is replicated metadata's bucket client for a StorageClass (default: S3). LeaseTTL,
+	// Now and Sleep are a delete's lease wait (defaults: LeaseTTL, the clock); tests replace them.
+	Stores   func(Replicated) Store
+	LeaseTTL time.Duration
+	Now      func() time.Time
+	Sleep    func(context.Context, time.Duration) error
 
 	mu sync.Mutex // the maps below only: never held across a command
 	// fsMu: one root mount at a time per file system (status, format, mount in order), so a slow
@@ -300,6 +253,7 @@ type Provider struct {
 	delErr   map[string]error
 	gc       map[string]*gcState // file system's key → its gc after deletes
 	gcRuns   sync.WaitGroup      // the gc goroutines (tests wait on it)
+	rep      replicatedState
 }
 
 // New returns the controller side.
@@ -414,6 +368,9 @@ func (p *Provider) mountRoot(ctx context.Context, fs Params, format bool) (strin
 
 // EnsureVolume implements ksi.Controller: the volume's folder, made once.
 func (p *Provider) EnsureVolume(ctx context.Context, v ksi.Volume) (ksi.VolumeStatus, error) {
+	if v.Class == Driver && isReplicated(v.Parameters) {
+		return p.ensureReplicated(ctx, v)
+	}
 	h, err := HandleFor(v.ID)
 	if err != nil {
 		return ksi.VolumeStatus{}, err
@@ -426,7 +383,7 @@ func (p *Provider) EnsureVolume(ctx context.Context, v ksi.Volume) (ksi.VolumeSt
 		// bucket for everyone (K-050).
 		return ksi.VolumeStatus{}, fmt.Errorf("volume %s needs a size: give it one in the silo's volumes[].size (e.g. 10Gi); a JuiceFS volume is held to it by a quota", h)
 	}
-	fs, err := ParamsFrom(v.Parameters, v.Secrets)
+	fs, err := ParamsFrom(v.Parameters)
 	if err != nil {
 		return ksi.VolumeStatus{}, err
 	}
@@ -479,13 +436,16 @@ func (p *Provider) DetachVolume(context.Context, ksi.Attachment) error {
 // system that was never formatted stays so (no volume: NotFound), and no folder is made. A folder
 // being deleted answers InProgress, never found.
 func (p *Provider) GetVolume(ctx context.Context, ref ksi.VolumeRef) (ksi.VolumeStatus, error) {
+	if ref.Class == Driver && isReplicated(ref.Parameters) {
+		return p.getReplicated(ctx, ref)
+	}
 	if err := checkHandle(ref.Handle); err != nil {
 		return ksi.VolumeStatus{}, err
 	}
 	if err := driverOf(ref.Class); err != nil {
 		return ksi.VolumeStatus{}, err
 	}
-	fs, err := ParamsFrom(ref.Parameters, ref.Secrets)
+	fs, err := ParamsFrom(ref.Parameters)
 	if err != nil {
 		return ksi.VolumeStatus{}, err
 	}
@@ -519,10 +479,13 @@ func (p *Provider) GetVolume(ctx context.Context, ref ksi.VolumeRef) (ksi.Volume
 // formatted, or a folder that isn't there: NotFound). NodeExpansion is false: the file system is
 // JuiceFS's, not one Kevaso formatted.
 func (p *Provider) ExpandVolume(ctx context.Context, ref ksi.VolumeRef, sizeBytes int64) (ksi.ExpandStatus, error) {
+	if ref.Class == Driver && isReplicated(ref.Parameters) {
+		return p.expandReplicated(ctx, ref, sizeBytes)
+	}
 	if _, err := p.GetVolume(ctx, ref); err != nil { // checks the handle, class, file system, folder
 		return ksi.ExpandStatus{}, err
 	}
-	fs, err := ParamsFrom(ref.Parameters, ref.Secrets)
+	fs, err := ParamsFrom(ref.Parameters)
 	if err != nil {
 		return ksi.ExpandStatus{}, err
 	}
@@ -545,13 +508,16 @@ func (p *Provider) ExpandVolume(ctx context.Context, ref ksi.VolumeRef, sizeByte
 // DeleteVolume implements ksi.Controller: removes the volume's folder, in the background (a big
 // one takes a while), answering ErrInProgress until it's gone.
 func (p *Provider) DeleteVolume(ctx context.Context, ref ksi.VolumeRef) error {
+	if ref.Class == Driver && isReplicated(ref.Parameters) {
+		return p.deleteReplicated(ctx, ref)
+	}
 	if err := checkHandle(ref.Handle); err != nil {
 		return err
 	}
 	if err := driverOf(ref.Class); err != nil {
 		return err
 	}
-	fs, err := ParamsFrom(ref.Parameters, ref.Secrets)
+	fs, err := ParamsFrom(ref.Parameters)
 	if err != nil {
 		return err
 	}

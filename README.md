@@ -2,8 +2,10 @@
 
 The [Kevaso](https://github.com/dlebee/kevaso) Provider for [JuiceFS](https://juicefs.com) (the
 Apache 2.0 community edition): one KSI storage driver, `juicefs`, whose volumes **follow the silo
-to any host**. A volume's data lives in an S3-compatible bucket and its metadata in a small
-database, so any host running the node side can mount it, in any region, with no shared network.
+to any host**. A volume's data lives in an S3-compatible bucket; its metadata either in a
+**Postgres** database you run, or **replicated** to the same bucket with no metadata server at all
+([below](#replicated-metadata-no-metadata-server)). Any host running the node side can mount a
+volume, in any region, with no shared network.
 A container silo whose volumes are all on such a StorageClass is movable **Anywhere**.
 
 One program, two sides, which kevasod runs from the Provider ([`provider.yaml`](provider.yaml)):
@@ -57,31 +59,13 @@ another's, or that must not take a stale write after a move.
 
 ## Configuration
 
-### The StorageClass: one file system
+### The StorageClass
 
-Each StorageClass naming the driver `juicefs` is one JuiceFS file system. Its parameters say where
-it is (not secret):
-
-| Parameter | |
-|---|---|
-| `metadataURL` | the metadata engine (Postgres, Redis, …), **without** a password: a call is refused if the URL holds one. Required |
-| `bucket` | the object store's URL. Required |
-| `storage` | the object store's type (default `s3`) |
-| `fileSystem` | the JuiceFS file system's name (default `kevaso`) |
-| `cacheSizeMiB` | the node side's local cache size (default juicefs's) |
-
-An unknown parameter is refused (a typo would otherwise be a default silently taken).
-
-Its `secretRef` names a Secret in `kevaso-system` whose keys are each optional:
-
-| Key | juicefs's environment |
-|---|---|
-| `access-key` | `ACCESS_KEY` |
-| `secret-key` | `SECRET_KEY` |
-| `meta-password` | `META_PASSWORD` |
-
-kevasod hands the parameters and the secret with every call, to either side; they reach the
-`juicefs` command through its environment, never its arguments or a log line.
+A StorageClass of the driver `juicefs` says where the data is (`data`) and where the metadata is
+(`metadata`: **exactly one** of `postgres` or `replicated`). A secret is never written in it: each
+is `{ secretRef: { name, key } }`, a key of a Secret in `kevaso-system`, which kevasod puts in place
+on each call. It reaches `juicefs` and `litestream` through their environment only, never their
+arguments, a file or a log line.
 
 ```yaml
 apiVersion: kevaso/v1
@@ -93,11 +77,34 @@ spec:
   driver: juicefs
   allowVolumeExpansion: true
   parameters:
-    metadataURL: postgres://juicefs@10.63.0.1:5432/juicefs
-    bucket: https://objects.example.com/kevaso-volumes
-  secretRef:
-    name: juicefs
+    data:
+      bucket: https://objects.example.com/kevaso-volumes
+      accessKey: { secretRef: { name: s3, key: access-key } }
+      secretKey: { secretRef: { name: s3, key: secret-key } }
+      cacheSizeMiB: 10240
+    metadata:
+      postgres:
+        url: postgres://juicefs@10.63.0.1:5432/juicefs
+        password: { secretRef: { name: juicefs-postgres, key: password } }
+        fileSystem: kevaso
 ```
+
+| Parameter | |
+|---|---|
+| `data.bucket` | the bucket's URL, `https://ENDPOINT/BUCKET` (S3). Required |
+| `data.region` | its signing region (Postgres: what juicefs finds; replicated: default `us-east-1`) |
+| `data.accessKey`, `data.secretKey` | the bucket's key pair, as secretRefs |
+| `data.cacheSizeMiB` | the node side's local cache size (default juicefs's) |
+| `metadata.postgres.url` | the database, `postgres://USER@HOST:PORT/DATABASE`, **without** a password (refused if it holds one). Required for Postgres |
+| `metadata.postgres.password` | its password, a secretRef |
+| `metadata.postgres.fileSystem` | the JuiceFS file system's name (default `kevaso`) |
+| `metadata.replicated.trashDays` | see [replicated metadata](#replicated-metadata-no-metadata-server) (default 1, never 0) |
+
+An unknown parameter is refused (a typo would otherwise be a default silently taken).
+
+**With `postgres`, each StorageClass is one JuiceFS file system**, one folder per volume, as the
+sections below describe. **With `replicated`, each volume is a file system of its own**
+([below](#replicated-metadata-no-metadata-server)).
 
 ### The Provider
 
@@ -108,6 +115,7 @@ The Provider's `spec.config` (all optional, not secret):
 | `stateDir` | the controller side's folder (default `/var/lib/kevaso-provider-juicefs`) |
 | `volumesDir` | the folder the node side mounts under (default kevasod's, `/var/lib/kevaso/volumes`) |
 | `juicefsBinary` | the `juicefs` command (default `juicefs`, on PATH; 1.4 or later) |
+| `litestreamBinary` | the `litestream` command, for replicated metadata (default `litestream`, on PATH; 0.5 or later) |
 
 The Provider has no secret of its own: each StorageClass brings its file system's.
 
@@ -160,9 +168,9 @@ make build
 make provider.yaml BASE_URL=http://HOST:8000   # writes bin/provider.yaml
 ```
 
-Create the StorageClass's Secret in `kevaso-system` (the keys `access-key`, `secret-key` and
-`meta-password`), edit the example StorageClass in `bin/provider.yaml` (its `metadataURL` and
-`bucket`), and apply it:
+Create the Secrets the StorageClass names in `kevaso-system` (the example: `s3` with the keys
+`access-key` and `secret-key`, `juicefs-postgres` with `password`), edit the example StorageClasses
+in `bin/provider.yaml` (their bucket and database), and apply it:
 
 ```bash
 kvo apply -f bin/provider.yaml
@@ -203,12 +211,104 @@ checks what the fakes can't:
 sudo KEVASO_JUICEFS_REAL=1 go test -count=1 -v -run TestRealHost ./juicefs/
 ```
 
+`juicefs/store_real_test.go` runs replicated metadata's bucket calls, its probe and its lease
+against a real bucket (it writes and removes objects under `kevaso-test/` only):
+
+```bash
+KEVASO_S3_TEST_BUCKET=https://s3.us-east-va.io.cloud.ovh.us/BUCKET KEVASO_S3_TEST_REGION=us-east-va \
+  ACCESS_KEY=… SECRET_KEY=… go test -count=1 -run TestRealS3 ./juicefs/
+```
+
 On real machines, `test/e2e` (build tag `e2e`) runs the driver end to end on Linodes, with the
 Linode provider's `linodetest` bed. It costs money and needs a Linode API token:
 
 ```bash
 KEVASO_LINODE_TOKEN_FILE=~/linode-token.txt make e2e
 ```
+
+## Replicated metadata: no metadata server
+
+A class with `metadata.replicated` needs only a bucket: no Postgres, nothing to keep highly available.
+Each volume is a JuiceFS file system of its own whose metadata is a SQLite file **on the host that
+mounts it**, replicated to the bucket every second by [Litestream](https://litestream.io). Its data is
+in the same bucket. When the silo moves, the next host restores the metadata from the bucket and
+mounts it (research D001, E043, E061–E065).
+
+**What it costs you:** a host that dies (power, kernel panic) loses **the writes acknowledged in its
+last second or so**, up to about 3 s on a remote bucket: on OVHcloud Object Storage, 4 hard crashes
+and partitions lost the writes of the last 0–3 s, and nothing older (the files that came back were
+whole and right; one file being written could come back empty). A clean move (the silo stopped,
+then started elsewhere) loses nothing: the old host ships the last changes before it lets go. Use it
+for data that can take that: caches, build trees, a database that has its own replication or backups.
+Use `juicefs` (a metadata database) for what can't.
+
+**One writer at a time**, without asking the control plane: each volume has a lease, an object in
+the bucket written only with S3 conditional writes (`If-None-Match: *`, `If-Match`). The host that
+mounts a volume renews it every 2.5 s; one that can't renew it for 10 s (cut off from the bucket)
+**fences itself**: it kills the volume's JuiceFS and Litestream at once, so the silo there gets I/O
+errors and nothing more reaches the bucket. Another host takes the lease only once nobody renewed it
+for 20 s on its own clock, then restores. So a host that comes back after its silo moved finds the
+lease taken and writes nothing (research E063; and on the dev setup with OVHcloud: fenced 8.4 s
+after a partition). **The bucket must support conditional writes** (tested: OVHcloud Object Storage
+and SeaweedFS; AWS S3 and Cloudflare R2 document them; check yours): the controller side probes it before it puts a volume there, and refuses
+one that doesn't.
+
+**What it costs the bucket:** an idle volume makes about 4,600 small PUTs a day (JuiceFS's session
+heartbeat at 60 s, each one a metadata change Litestream ships), a busy one about 1.3 a second, and
+its replica stays small (16 MB next to 2.9 GB of data). Free on a bucket with no request fees
+(OVHcloud, Backblaze B2); on AWS S3 or R2 about $1 per idle volume a month, $16–18 for a busy one
+(research E062, E065).
+
+### Its StorageClass
+
+```yaml
+apiVersion: kevaso/v1
+kind: StorageClass
+metadata:
+  name: replicated
+spec:
+  provider: juicefs
+  driver: juicefs
+  allowVolumeExpansion: true
+  parameters:
+    data:
+      bucket: https://s3.us-east-va.io.cloud.ovh.us/kevaso-volumes   # path-style: https://ENDPOINT/BUCKET
+      region: us-east-va                                             # the signing region (default us-east-1)
+      accessKey: { secretRef: { name: s3, key: access-key } }
+      secretKey: { secretRef: { name: s3, key: secret-key } }
+    metadata:
+      replicated:
+        trashDays: 1
+```
+
+`data.bucket` must be path-style with no prefix here. `metadata.replicated.trashDays` is JuiceFS's
+trash, in days (default 1). **Never 0**: a restored volume's metadata may still use chunks deleted
+after it was replicated, and the trash keeps them (E043).
+
+Each volume of a class lives in the bucket under its own name, `kvo-` and a hash of the volume's
+ID: JuiceFS's objects under `kvo-…/`, Kevaso's (its record, its lease, Litestream's replica) under
+`kevaso/kvo-…/`. Many classes and volumes can share one bucket. Litestream's configuration names
+`${ACCESS_KEY}`, never the value.
+
+### How it runs
+
+- **The controller side** never touches metadata: it probes the bucket, writes each volume's record
+  (its ID and size), raises the size, and deletes a volume's objects. It refuses to delete a volume
+  whose lease is still renewed (mounted somewhere), and waits out the lease of a host that died.
+- **The node side** starts a **keeper** for each volume it mounts: a process of its own (this
+  program's `keep` command), which outlives a restart of the node side. In order: take the lease,
+  restore the metadata from the bucket (never a host's own older copy), `juicefs fsck` it, or format
+  the file system the first time; start Litestream; mount (in the foreground: JuiceFS and Litestream
+  are the keeper's children, killed by the kernel if the keeper dies); keep the lease. When the volume
+  is unmounted it gives Litestream three seconds to ship the last changes, stops it and gives the
+  lease back, so the next host takes it at once. Its log is
+  `/var/lib/kevaso-provider-juicefs/replicated/kvo-…/keeper.log`.
+- The size is the file system's capacity (`juicefs format --capacity`); a bigger size reaches the
+  host that has the volume mounted within 30 s.
+- `litestream` (0.5 or later) must be on the workers' PATH, or the config's `litestreamBinary`.
+- **A host loss is not automatic** with a container silo: Kevaso doesn't start a second copy while
+  the old host may still be running. Once you know it's off, `kvo move silo NAME --to HOST --recreate
+  --confirm-fenced` starts it elsewhere; the lease stops the old host writing even if you were wrong.
 
 ## Not yet
 

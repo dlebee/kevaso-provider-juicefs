@@ -1,4 +1,4 @@
-# The JuiceFS Provider, and an example StorageClass (one JuiceFS file system).
+# The JuiceFS Provider, and an example StorageClass of each kind of metadata.
 # `make provider.yaml BASE_URL=http://HOST:PORT` writes bin/provider.yaml with the sources' URLs
 # under that base and the sha256s of the binaries `make build` made.
 apiVersion: kevaso/v1
@@ -6,11 +6,12 @@ kind: Provider
 metadata:
   name: juicefs
 spec:
-  version: 0.2.0
+  version: 0.3.0
   drivers: [ksi]
   # config (all optional): stateDir (the controller side's, default /var/lib/kevaso-provider-juicefs),
-  # volumesDir (the node side mounts only below it, default /var/lib/kevaso/volumes) and
-  # juicefsBinary (default juicefs, on PATH).
+  # volumesDir (the node side mounts only below it, default /var/lib/kevaso/volumes),
+  # juicefsBinary (default juicefs, on PATH) and litestreamBinary (for replicated metadata, default
+  # litestream, on PATH).
   nodeSide:
     runtime: process   # a hardened systemd unit (openshell: an OpenShell sandbox, refused for now)
     # Its mounts must be the host's: kevasod, the container runtimes and virtiofsd use them.
@@ -35,6 +36,8 @@ spec:
     - {os: linux, arch: amd64, url: "@BASE_URL@/kevaso-provider-juicefs-linux-amd64", sha256: "@SHA256_LINUX_AMD64@"}
     - {os: linux, arch: arm64, url: "@BASE_URL@/kevaso-provider-juicefs-linux-arm64", sha256: "@SHA256_LINUX_ARM64@"}
 ---
+# Metadata in Postgres: the class is one JuiceFS file system, one folder per volume. Each secret is
+# a secretRef: a key of a Secret in kevaso-system, put in place by kevasod on each call.
 apiVersion: kevaso/v1
 kind: StorageClass
 metadata:
@@ -44,10 +47,34 @@ spec:
   driver: juicefs
   allowVolumeExpansion: true   # a claim may grow (ExpandVolume raises its folder's quota)
   parameters:
-    metadataURL: postgres://juicefs@10.63.0.1:5432/juicefs   # no password here: the secret's meta-password
-    bucket: https://objects.example.com/kevaso-volumes
-    storage: s3          # the default
-    fileSystem: kevaso   # the default
-    cacheSizeMiB: "10240"
-  secretRef:
-    name: juicefs   # a Secret in kevaso-system with the keys access-key, secret-key and meta-password (each optional)
+    data:
+      bucket: https://objects.example.com/kevaso-volumes
+      accessKey: { secretRef: { name: s3, key: access-key } }
+      secretKey: { secretRef: { name: s3, key: secret-key } }
+      cacheSizeMiB: 10240
+    metadata:
+      postgres:
+        url: postgres://juicefs@10.63.0.1:5432/juicefs   # no password here: password, below
+        password: { secretRef: { name: juicefs-postgres, key: password } }
+        fileSystem: kevaso   # the default
+---
+# Replicated metadata: no metadata server. Each volume's metadata is SQLite on the host that mounts
+# it, replicated to the bucket every second by Litestream; a host's crash loses about its last
+# second of writes (README). The bucket must support S3 conditional writes (the controller side checks).
+apiVersion: kevaso/v1
+kind: StorageClass
+metadata:
+  name: replicated
+spec:
+  provider: juicefs
+  driver: juicefs
+  allowVolumeExpansion: true
+  parameters:
+    data:
+      bucket: https://objects.example.com/kevaso-volumes   # path-style: https://ENDPOINT/BUCKET
+      region: us-east-1    # the bucket's signing region (the default)
+      accessKey: { secretRef: { name: s3, key: access-key } }
+      secretKey: { secretRef: { name: s3, key: secret-key } }
+    metadata:
+      replicated:
+        trashDays: 1       # the default; never 0

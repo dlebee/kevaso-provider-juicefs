@@ -132,7 +132,7 @@ func TestExecGCAndItsFailure(t *testing.T) {
 		got, gotEnv = append([]string{name}, args...), env
 		return []byte(gcOut), 0, nil
 	}}
-	fs, err := ParamsFrom(testParams, testSecrets)
+	fs, err := ParamsFrom(testParams)
 	if err != nil {
 		t.Fatal(err)
 	}
