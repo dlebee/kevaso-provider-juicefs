@@ -1,0 +1,31 @@
+name: release
+# A tag vX.Y.Z publishes the provider: both Linux binaries, SHA256SUMS, and provider.yaml (the
+# Provider only, its sources pointing at this release's assets with their sha256s).
+on:
+  push: { tags: ['v*'] }
+permissions: { contents: write }
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - name: the tag is the Provider's version
+        run: |
+          v=$(awk '$1=="version:"{print $2; exit}' provider.yaml)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME but provider.yaml says version $v"; exit 1; }
+      - run: make vet test
+      - name: build
+        run: |
+          make provider.yaml BASE_URL=https://github.com/${{ github.repository }}/releases/download/$GITHUB_REF_NAME
+          awk '/^---/{exit} {print}' bin/provider.yaml > provider-release.yaml
+          cd bin && sha256sum kevaso-provider-juicefs-linux-amd64 kevaso-provider-juicefs-linux-arm64 > SHA256SUMS
+      - name: publish
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          cp provider-release.yaml bin/provider.yaml
+          gh release create "$GITHUB_REF_NAME" --prerelease --title "$GITHUB_REF_NAME" \
+            --notes "Install: gh release download $GITHUB_REF_NAME --repo ${{ github.repository }} --pattern provider.yaml, then kvo apply -f provider.yaml (a cluster admin)." \
+            bin/kevaso-provider-juicefs-linux-amd64 bin/kevaso-provider-juicefs-linux-arm64 bin/SHA256SUMS bin/provider.yaml
